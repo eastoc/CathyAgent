@@ -6,8 +6,10 @@ __pycache__/
 third_party/
 workspaces/
 data/
-tests/
+tests/*
 tests/**
+!tests/test_tool_executor.py
+!tests/test_agent_flow.py
 !simulation/mujoco/vla/tests/
 !simulation/mujoco/vla/tests/*.py
 /data/**

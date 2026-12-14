@@ -4,6 +4,7 @@ description: 联网搜索（基于 Tavily），返回带链接的摘要结果。
 
 tools:
   - name: web_search
+    max_concurrency: 3
     description: >-
       在互联网上搜索最新信息。当用户问题涉及时效性、事实核对、新闻或你不知道的内容时调用。
       返回若干条带标题、链接、摘要的结果。

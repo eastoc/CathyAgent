@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 from abc import ABC, abstractmethod
 from typing import Any
 
@@ -46,9 +45,7 @@ class ToolPlugin(ABC):
         的同步调用，因此不适合不可撤销的长时间机器人动作。
         """
 
-        loop = asyncio.get_running_loop()
-        call = functools.partial(self.execute, tool_name, params)
-        return await loop.run_in_executor(None, call)
+        return await asyncio.to_thread(self.execute, tool_name, params)
 
     def health_check(self) -> bool:
         """Registry 可定期探活；默认返回 True。"""

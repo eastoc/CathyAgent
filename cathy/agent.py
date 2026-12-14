@@ -2,15 +2,16 @@
 
 astream() 是普通请求的真实执行入口；astream_task() 负责后台工具完成后的
 continuation。arun()/aresume_task() 收集事件，run()/run_request() 仅保留为
-同步兼容层。工具通过 ToolExecutionPolicy 做受控并发与后台调度。
+同步兼容层。主循环通过 TurnContext 衔接准备、生成、工具执行和回答处理
+四个阶段，工具通过 ToolExecutor 做受控并发与后台调度。
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
 import weakref
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, AsyncIterator, Callable, Sequence
 
 from .contracts import (
@@ -21,7 +22,7 @@ from .contracts import (
     EventSink,
     ModelClient,
     ModelToolCall,
-    ModelTurnState,
+    ModelResponse,
     RunContext,
     RunRecord,
     ToolInvocation,
@@ -29,7 +30,6 @@ from .contracts import (
 )
 from .contracts.content import (
     ContentBlock,
-    TextBlock,
     coerce_content_blocks,
     serialize_content_blocks,
     text_content,
@@ -39,16 +39,23 @@ from .context import ContextAssembler
 from .hooks import (
     HookEvent,
     HookManager,
-    POST_TOOL_USE,
     PRE_TOOL_USE,
     STOP,
     USER_PROMPT_SUBMIT,
 )
 from .llm_errors import LLMCallError
 from .model_clients.invoke import astream_model_response
-from .plugins import PluginRegistry, TaskRegistry, ToolScheduler
+from .plugins import (
+    PluginRegistry,
+    PreparedToolCall,
+    TaskRegistry,
+    ToolExecutor,
+    ToolScheduler,
+)
 from .session.models import Message, Session
 from .session.store import AsyncSessionStore, SessionStore
+from .turn import Continuation, TurnContext
+from .turn import EventFactory as _EventFactory
 
 
 @dataclass
@@ -64,24 +71,6 @@ class AgentTrace:
 
     def add(self, step_type: str, payload: dict) -> None:
         self.steps.append({"type": step_type, **payload})
-
-
-class _EventFactory:
-    def __init__(self, *, run_id: str, session_id: str) -> None:
-        self.run_id = run_id
-        self.session_id = session_id
-        self.sequence = 0
-
-    def create(self, event_type: str, payload: dict[str, Any] | None = None) -> AgentEvent:
-        self.sequence += 1
-        return AgentEvent(
-            type=event_type,
-            run_id=self.run_id,
-            session_id=self.session_id,
-            sequence=self.sequence,
-            timestamp=time.time(),
-            payload=payload or {},
-        )
 
 
 def _model_tool_calls_to_dicts(tool_calls: tuple[ModelToolCall, ...]) -> list[dict]:
@@ -124,6 +113,12 @@ class Agent:
         self.permission_cfg = permission_cfg or {}
         self.attachment_resolver = attachment_resolver
         self.tool_scheduler = tool_scheduler or ToolScheduler(tools)
+        self.tool_executor = ToolExecutor(
+            tools,
+            hooks=hooks,
+            permission_cfg=self.permission_cfg,
+            scheduler=self.tool_scheduler,
+        )
         self.task_registry = task_registry or TaskRegistry(
             scheduler=self.tool_scheduler,
             store=store,
@@ -460,523 +455,489 @@ class Agent:
         context: RunContext,
         factory: _EventFactory,
         *,
-        continuation: tuple[ModelTurnState, list[dict[str, Any]], list[str]] | None = None,
+        continuation: Continuation | None = None,
     ) -> AsyncIterator[AgentEvent]:
-        active_pending_ids: list[str]
+        """按准备、生成、工具执行或回答处理的顺序驱动一次运行。"""
+        turn = TurnContext(session, request, context, factory)
+        async for event in self._astream_prepare(turn, continuation=continuation):
+            yield event
+        if turn.finished:
+            return
+
+        for step in range(self.config.max_steps):
+            turn.step = step
+            async for event in self._astream_generate(turn):
+                yield event
+            if turn.finished:
+                return
+
+            response = turn.response
+            assert response is not None
+            phase = (
+                self._astream_execute_tools(turn, response)
+                if response.tool_calls
+                else self._astream_finalize(turn, response)
+            )
+            async for event in phase:
+                yield event
+            if turn.finished:
+                return
+
+        async for event in self._astream_max_steps(turn):
+            yield event
+
+    async def _astream_prepare(
+        self,
+        turn: TurnContext,
+        *,
+        continuation: Continuation | None,
+    ) -> AsyncIterator[AgentEvent]:
+        """处理输入 Hook、持久化用户消息，并装配普通请求或续跑的上下文。"""
+
         if continuation is None:
-            if request is None:
+            if turn.request is None:
                 raise ValueError("普通运行缺少 AgentRequest")
-            yield factory.create(
+            yield turn.events.create(
                 "run_started",
                 {
-                    "episode_id": context.episode_id,
-                    "env_idx": context.env_idx,
-                    "metadata": dict(context.metadata),
+                    "episode_id": turn.run_context.episode_id,
+                    "env_idx": turn.run_context.env_idx,
+                    "metadata": dict(turn.run_context.metadata),
                 },
             )
 
-            user_input = request.text
-            injected_after_user: list[str] = []
             decision = await self._adispatch(
                 USER_PROMPT_SUBMIT,
-                session_id=session.id,
+                session_id=turn.session.id,
                 payload={
-                    "user_input": user_input,
-                    "content": serialize_content_blocks(request.content),
-                    "attachment_ids": list(request.attachment_ids),
-                    "metadata": dict(request.metadata),
+                    "user_input": turn.request.text,
+                    "content": serialize_content_blocks(turn.request.content),
+                    "attachment_ids": list(turn.request.attachment_ids),
+                    "metadata": dict(turn.request.metadata),
                 },
             )
             if decision is not None:
                 if decision.rewrite_user_input is not None:
-                    user_input = str(decision.rewrite_user_input)
-                    request = request.with_text(user_input)
-                if decision.inject_context:
-                    injected_after_user.append(decision.inject_context)
-                yield factory.create(
-                    "request_submitted",
-                    {
-                        "content": serialize_content_blocks(request.content),
-                        "attachment_ids": list(request.attachment_ids),
-                        "metadata": dict(request.metadata),
-                    },
-                )
-                if decision.block:
-                    reason = decision.block_reason or "[hook:UserPromptSubmit] 已阻断"
-                    user_msg = Message(
-                        role="user",
-                        content=request.content,
-                        metadata=dict(request.metadata),
-                    )
-                    await self._apersist_message(session, user_msg)
-                    blocked_msg = Message(role="assistant", content=text_content(reason))
-                    await self._apersist_message(session, blocked_msg)
-                    yield factory.create(
-                        "hook_blocked",
-                        {"event": USER_PROMPT_SUBMIT, "reason": reason},
-                    )
-                    yield factory.create("run_completed", {"content": reason})
-                    return
+                    turn.request = turn.request.with_text(str(decision.rewrite_user_input))
 
-            else:
-                yield factory.create(
-                    "request_submitted",
-                    {
-                        "content": serialize_content_blocks(request.content),
-                        "attachment_ids": list(request.attachment_ids),
-                        "metadata": dict(request.metadata),
-                    },
-                )
-
-            user_msg = Message(
-                role="user",
-                content=request.content,
-                metadata=dict(request.metadata),
-            )
-            await self._apersist_message(session, user_msg)
-
-            messages = await self.assembler.aassemble(session)
-            for injected in injected_after_user:
-                messages.append(
-                    {
-                        "role": "system",
-                        "content": text_model_content(
-                            f"[hook:UserPromptSubmit] {injected}"
-                        ),
-                    }
-                )
-            turn_state = None
-            delta_messages: list[dict[str, Any]] | None = None
-            active_pending_ids = []
-        else:
-            turn_state, delta_messages, active_pending_ids = continuation
-            messages = await self.assembler.aassemble(session)
-            yield factory.create(
-                "continuation_started",
+            yield turn.events.create(
+                "request_submitted",
                 {
-                    "previous_response_id": str(turn_state.value),
-                    "pending_task_ids": list(active_pending_ids),
+                    "content": serialize_content_blocks(turn.request.content),
+                    "attachment_ids": list(turn.request.attachment_ids),
+                    "metadata": dict(turn.request.metadata),
                 },
             )
 
-        model_tools = self.tools.model_tools() or None
-        pending_group_id = factory.run_id
-        if active_pending_ids:
-            first_pending = await self.task_registry.aget(active_pending_ids[0])
+            user_msg = Message(
+                role="user",
+                content=turn.request.content,
+                metadata=dict(turn.request.metadata),
+            )
+            await self._apersist_message(turn.session, user_msg)
+
+            if decision is not None and decision.block:
+                reason = decision.block_reason or "[hook:UserPromptSubmit] 已阻断"
+                blocked_msg = Message(role="assistant", content=text_content(reason))
+                await self._apersist_message(turn.session, blocked_msg)
+                yield turn.events.create(
+                    "hook_blocked",
+                    {"event": USER_PROMPT_SUBMIT, "reason": reason},
+                )
+                turn.finished = True
+                yield turn.events.create("run_completed", {"content": reason})
+                return
+
+            turn.messages = await self.assembler.aassemble(turn.session)
+            if decision is not None and decision.inject_context:
+                turn.messages.append(
+                    {
+                        "role": "system",
+                        "content": text_model_content(
+                            f"[hook:UserPromptSubmit] {decision.inject_context}"
+                        ),
+                    }
+                )
+        else:
+            turn.model_state, turn.delta_messages, turn.pending_task_ids = continuation
+            turn.messages = await self.assembler.aassemble(turn.session)
+            yield turn.events.create(
+                "continuation_started",
+                {
+                    "previous_response_id": str(turn.model_state.value),
+                    "pending_task_ids": list(turn.pending_task_ids),
+                },
+            )
+
+        turn.model_tools = self.tools.model_tools() or None
+        turn.pending_group_id = turn.events.run_id
+        if turn.pending_task_ids:
+            first_pending = await self.task_registry.aget(turn.pending_task_ids[0])
             if first_pending is not None:
-                pending_group_id = str(
+                turn.pending_group_id = str(
                     first_pending.metadata.get("pending_group_id")
                     or first_pending.run_id
                 )
 
-        for step in range(self.config.max_steps):
-            yield factory.create("model_started", {"step": step})
-            try:
-                response = None
-                async for model_event in astream_model_response(
-                    self.llm,
-                    messages,
-                    tools=model_tools,
-                    stage="main_react",
-                    turn_state=turn_state,
-                    delta_messages=delta_messages,
-                    attachment_resolver=self.attachment_resolver,
-                ):
-                    if model_event.type == "text_delta":
-                        yield factory.create(
-                            "model_text_delta",
-                            {"step": step, "text": model_event.text},
-                        )
-                    elif model_event.type == "reasoning_delta":
-                        yield factory.create(
-                            "model_reasoning_delta",
-                            {"step": step, "text": model_event.text},
-                        )
-                    elif model_event.type == "tool_call_started":
-                        yield factory.create(
-                            "model_tool_call_started",
-                            {"step": step, **dict(model_event.metadata)},
-                        )
-                    elif model_event.type == "tool_call_delta":
-                        yield factory.create(
-                            "model_tool_call_delta",
-                            {
-                                "step": step,
-                                "delta": model_event.text,
-                                **dict(model_event.metadata),
-                            },
-                        )
-                    elif model_event.type == "tool_call_completed":
-                        tool_call = model_event.metadata.get("tool_call")
-                        payload = {
-                            "step": step,
-                            "item_id": model_event.metadata.get("item_id"),
-                            "output_index": model_event.metadata.get("output_index"),
-                        }
-                        if isinstance(tool_call, ModelToolCall):
-                            payload.update(
-                                {
-                                    "call_id": tool_call.id,
-                                    "name": tool_call.name,
-                                    "arguments": dict(tool_call.arguments),
-                                    "async_execution": tool_call.async_execution,
-                                }
-                            )
-                        yield factory.create("model_tool_call_completed", payload)
-                    elif model_event.type in {
-                        "response_completed",
-                        "response_incomplete",
-                    }:
-                        response = model_event.response
-                if response is None:
-                    raise RuntimeError("模型事件流结束但没有完整 response")
-            except LLMCallError as exc:
-                content = _llm_error_message(exc)
-                await self._apersist_message(
-                    session,
-                    Message(role="assistant", content=text_content(content)),
-                )
-                yield factory.create(
-                    "llm_error",
-                    {
-                        "step": step,
-                        "failure": exc.failure.to_dict(),
-                    },
-                )
-                yield factory.create(
-                    "run_failed",
-                    {
-                        "content": content,
-                        "reason": "llm_error",
-                    },
-                )
-                return
+    async def _astream_generate(self, turn: TurnContext) -> AsyncIterator[AgentEvent]:
+        """转发模型流事件，保存完整响应，并更新后台任务的续跑位置。"""
 
-            yield factory.create(
-                "model_completed",
+        yield turn.events.create("model_started", {"step": turn.step})
+        try:
+            response = None
+            async for model_event in astream_model_response(
+                self.llm,
+                turn.messages,
+                tools=turn.model_tools,
+                stage="main_react",
+                turn_state=turn.model_state,
+                delta_messages=turn.delta_messages,
+                attachment_resolver=self.attachment_resolver,
+            ):
+                if model_event.type == "text_delta":
+                    yield turn.events.create(
+                        "model_text_delta",
+                        {"step": turn.step, "text": model_event.text},
+                    )
+                elif model_event.type == "reasoning_delta":
+                    yield turn.events.create(
+                        "model_reasoning_delta",
+                        {"step": turn.step, "text": model_event.text},
+                    )
+                elif model_event.type == "tool_call_started":
+                    yield turn.events.create(
+                        "model_tool_call_started",
+                        {"step": turn.step, **dict(model_event.metadata)},
+                    )
+                elif model_event.type == "tool_call_delta":
+                    yield turn.events.create(
+                        "model_tool_call_delta",
+                        {
+                            "step": turn.step,
+                            "delta": model_event.text,
+                            **dict(model_event.metadata),
+                        },
+                    )
+                elif model_event.type == "tool_call_completed":
+                    tool_call = model_event.metadata.get("tool_call")
+                    payload = {
+                        "step": turn.step,
+                        "item_id": model_event.metadata.get("item_id"),
+                        "output_index": model_event.metadata.get("output_index"),
+                    }
+                    if isinstance(tool_call, ModelToolCall):
+                        payload.update(
+                            {
+                                "call_id": tool_call.id,
+                                "name": tool_call.name,
+                                "arguments": dict(tool_call.arguments),
+                                "async_execution": tool_call.async_execution,
+                            }
+                        )
+                    yield turn.events.create("model_tool_call_completed", payload)
+                elif model_event.type in {
+                    "response_completed",
+                    "response_incomplete",
+                }:
+                    response = model_event.response
+            if response is None:
+                raise RuntimeError("模型事件流结束但没有完整 response")
+        except LLMCallError as exc:
+            content = _llm_error_message(exc)
+            await self._apersist_message(
+                turn.session,
+                Message(role="assistant", content=text_content(content)),
+            )
+            yield turn.events.create(
+                "llm_error",
                 {
-                    "step": step,
-                    "tool_call_count": len(response.tool_calls),
+                    "step": turn.step,
+                    "failure": exc.failure.to_dict(),
+                },
+            )
+            turn.finished = True
+            yield turn.events.create(
+                "run_failed",
+                {
+                    "content": content,
+                    "reason": "llm_error",
+                },
+            )
+            return
+
+        yield turn.events.create(
+            "model_completed",
+            {
+                "step": turn.step,
+                "tool_call_count": len(response.tool_calls),
+            },
+        )
+
+        if response.next_turn_state is not None:
+            latest_response_id = str(response.next_turn_state.value)
+            for task_id in turn.pending_task_ids:
+                await self.task_registry.aupdate_latest_response_id(
+                    task_id,
+                    latest_response_id,
+                )
+
+        turn.response = response
+
+    async def _astream_execute_tools(
+        self,
+        turn: TurnContext,
+        response: ModelResponse,
+    ) -> AsyncIterator[AgentEvent]:
+        """经共享执行器调度工具、排队后台任务，并按模型调用顺序写回结果。"""
+
+        assistant_msg = Message(
+            role="assistant",
+            content=text_content(response.text or ""),
+            tool_calls=_model_tool_calls_to_dicts(response.tool_calls),
+            reasoning=response.reasoning,
+        )
+        await self._apersist_message(turn.session, assistant_msg)
+        turn.messages.append(assistant_msg.to_model_dict())
+
+        tool_result_messages: list[dict[str, Any]] = []
+        prepared: list[int] = []
+        background_prepared: list[int] = []
+        background_indices: set[int] = set()
+        outcomes: dict[int, ToolResult] = {}
+        prepared_calls: dict[int, PreparedToolCall] = {}
+
+        # Hook 和权限判断保持确定性的模型输出顺序；通过的工具随后统一提交给
+        # ToolScheduler，由 max_concurrency/concurrency_key 决定实际并发度。
+        for index, tc in enumerate(response.tool_calls):
+            name = tc.name
+            call = await self.tool_executor.prepare(
+                ToolInvocation(call_id=tc.id, name=name, arguments=tc.arguments),
+                session_id=turn.session.id,
+                async_execution=tc.async_execution,
+            )
+            prepared_calls[index] = call
+            args = dict(call.invocation.arguments)
+            if call.rejection is not None:
+                outcomes[index] = call.rejection
+                if call.block_reason is not None:
+                    yield turn.events.create(
+                        "hook_blocked",
+                        {
+                            "event": PRE_TOOL_USE,
+                            "tool": name,
+                            "reason": call.block_reason,
+                            "step": turn.step,
+                        },
+                    )
+                continue
+
+            yield turn.events.create(
+                "tool_started",
+                {
+                    "step": turn.step,
+                    "call_id": tc.id,
+                    "name": name,
+                    "args": args,
+                },
+            )
+            if call.policy.mode == "background":
+                background_prepared.append(index)
+                background_indices.add(index)
+            else:
+                prepared.append(index)
+
+        scheduled_results = await self.tool_executor.schedule_many(
+            [prepared_calls[index].invocation for index in prepared],
+            session_id=turn.session.id,
+        )
+        for index, tool_result in zip(prepared, scheduled_results):
+            outcomes[index] = tool_result
+
+        provider_response_id = (
+            str(response.next_turn_state.value)
+            if response.next_turn_state is not None
+            else None
+        )
+        for index in background_prepared:
+            tc = response.tool_calls[index]
+            name = tc.name
+            if provider_response_id is None:
+                outcomes[index] = ToolResult.failed(
+                    call_id=tc.id,
+                    tool_name=name,
+                    message="异步工具调用缺少 provider response_id",
+                    error_code="missing_response_id",
+                )
+                background_indices.discard(index)
+                continue
+            queued = await self.task_registry.submit(
+                prepared_calls[index].invocation,
+                run_id=turn.events.run_id,
+                session_id=turn.session.id,
+                provider=type(self.llm).__name__,
+                provider_call_id=tc.id,
+                provider_response_id=provider_response_id,
+                latest_response_id=provider_response_id,
+                metadata={
+                    "step": turn.step,
+                    "output_index": index,
+                    "pending_group_id": turn.pending_group_id,
+                    "root_run_id": turn.run_context.root_run_id or turn.run_context.run_id,
+                },
+                execute=partial(
+                    self.tool_executor.aexecute_background,
+                    session_id=turn.session.id,
+                ),
+            )
+            turn.pending_task_ids.append(queued.task_id)
+            yield turn.events.create(
+                "tool_task_queued",
+                {
+                    "step": turn.step,
+                    "task_id": queued.task_id,
+                    "call_id": tc.id,
+                    "name": name,
+                    "status": queued.status,
                 },
             )
 
-            if response.next_turn_state is not None:
-                latest_response_id = str(response.next_turn_state.value)
-                for task_id in active_pending_ids:
-                    await self.task_registry.aupdate_latest_response_id(
-                        task_id,
-                        latest_response_id,
-                    )
-
-            if not response.tool_calls:
-                content = (response.text or "").strip()
-                if active_pending_ids:
-                    await self._apersist_message(
-                        session,
-                        Message(role="assistant", content=text_content(content)),
-                    )
-                    yield factory.create(
-                        "run_pending",
-                        {
-                            "content": content,
-                            "step": step,
-                            "task_ids": list(active_pending_ids),
-                        },
-                    )
-                    return
-                stop_decision = await self._adispatch(
-                    STOP,
-                    session_id=session.id,
-                    payload={"final_answer": content, "step": step},
-                )
-                if stop_decision is not None:
-                    if stop_decision.rewrite_final_answer is not None:
-                        content = str(stop_decision.rewrite_final_answer)
-                    if stop_decision.block:
-                        reason = (
-                            stop_decision.block_reason
-                            or "[hook:Stop] 请改写你的回答"
-                        )
-                        nudge_message = {
-                            "role": "system",
-                            "content": text_model_content(
-                                f"[hook:Stop] 你刚才的回答被拦截：{reason}。"
-                                "请基于现有上下文重新作答。"
-                            ),
-                        }
-                        messages.append(nudge_message)
-                        turn_state = response.next_turn_state
-                        delta_messages = [nudge_message]
-                        yield factory.create(
-                            "hook_blocked",
-                            {
-                                "event": STOP,
-                                "reason": reason,
-                                "step": step,
-                            },
-                        )
-                        continue
-
-                await self._apersist_message(
-                    session,
-                    Message(role="assistant", content=text_content(content)),
-                )
-                yield factory.create(
-                    "run_completed",
-                    {"content": content, "step": step},
-                )
-                return
-
-            assistant_msg = Message(
-                role="assistant",
-                content=text_content(response.text or ""),
-                tool_calls=_model_tool_calls_to_dicts(response.tool_calls),
-                reasoning=response.reasoning,
-            )
-            await self._apersist_message(session, assistant_msg)
-            messages.append(assistant_msg.to_model_dict())
-
-            tool_result_messages: list[dict[str, Any]] = []
-            prepared: list[tuple[int, ModelToolCall, str, dict[str, Any]]] = []
-            background_prepared: list[
-                tuple[int, ModelToolCall, str, dict[str, Any]]
-            ] = []
-            background_indices: set[int] = set()
-            outcomes: dict[int, str | ToolResult] = {}
-            effective_args: dict[int, dict[str, Any]] = {}
-
-            # Hook 和权限判断保持确定性的模型输出顺序；通过的工具随后统一提交给
-            # ToolScheduler，由 max_concurrency/concurrency_key 决定实际并发度。
-            for index, tc in enumerate(response.tool_calls):
-                name = tc.name
-                args = dict(tc.arguments)
-                desc = None
-                get_desc = getattr(self.tools, "get_tool_descriptor", None)
-                if callable(get_desc):
-                    desc = get_desc(name)
-                trust_level = getattr(desc, "trust_level", "untrusted")
-                policy = self.tool_scheduler.get_policy(name)
-                if tc.async_execution and policy.mode != "background":
-                    outcomes[index] = (
-                        f"[ToolError:{name}][ASYNC_NOT_ALLOWED] "
-                        "模型请求异步执行，但工具未声明 execution_mode=background"
-                    )
-                    effective_args[index] = args
-                    continue
-
-                interaction_mode = "non_interactive"
-                try:
-                    import sys
-
-                    interaction_mode = (
-                        "interactive" if sys.stdin.isatty() else "non_interactive"
-                    )
-                except Exception:
-                    pass
-
-                pre_decision = await self._adispatch(
-                    PRE_TOOL_USE,
-                    session_id=session.id,
-                    matcher_target=name,
-                    payload={
-                        "tool": name,
-                        "params": args,
-                        "trust_level": trust_level,
-                    },
-                    meta={
-                        "trust_policy": dict(
-                            self.permission_cfg.get("trust_policy") or {}
-                        ),
-                        "mcp_rules": dict(
-                            self.permission_cfg.get("mcp_rules") or {}
-                        ),
-                        "non_interactive_fallback": str(
-                            self.permission_cfg.get("non_interactive_fallback")
-                            or "deny"
-                        ),
-                        "interaction_mode": interaction_mode,
-                    },
-                )
-                if pre_decision is not None:
-                    if pre_decision.rewrite_params is not None:
-                        args = dict(pre_decision.rewrite_params)
-                    effective_args[index] = args
-                    if pre_decision.block:
-                        reason = (
-                            pre_decision.block_reason
-                            or "[hook:PreToolUse] 已阻断"
-                        )
-                        result = f"[ToolError:{name}][BLOCKED] {reason}"
-                        yield factory.create(
-                            "hook_blocked",
-                            {
-                                "event": PRE_TOOL_USE,
-                                "tool": name,
-                                "reason": reason,
-                                "step": step,
-                            },
-                        )
-                        outcomes[index] = result
-                        continue
-                else:
-                    effective_args[index] = args
-
-                yield factory.create(
-                    "tool_started",
-                    {
-                        "step": step,
-                        "call_id": tc.id,
-                        "name": name,
-                        "args": args,
-                    },
-                )
-                if policy.mode == "background":
-                    background_prepared.append((index, tc, name, args))
-                    background_indices.add(index)
-                else:
-                    prepared.append((index, tc, name, args))
-
-            scheduled_results = await self.tool_scheduler.execute_many(
-                [
-                    ToolInvocation(
-                        call_id=tc.id,
-                        name=name,
-                        arguments=args,
-                    )
-                    for _index, tc, name, args in prepared
-                ]
-            )
-            for (index, _tc, _name, _args), tool_result in zip(
-                prepared,
-                scheduled_results,
-            ):
-                outcomes[index] = tool_result
-
-            provider_response_id = (
-                str(response.next_turn_state.value)
-                if response.next_turn_state is not None
-                else None
-            )
-            for index, tc, name, args in background_prepared:
-                if provider_response_id is None:
-                    outcomes[index] = ToolResult.failed(
-                        call_id=tc.id,
-                        tool_name=name,
-                        message="异步工具调用缺少 provider response_id",
-                        error_code="missing_response_id",
-                    )
-                    background_indices.discard(index)
-                    continue
-                queued = await self.task_registry.submit(
-                    ToolInvocation(call_id=tc.id, name=name, arguments=args),
-                    run_id=factory.run_id,
-                    session_id=session.id,
-                    provider=type(self.llm).__name__,
-                    provider_call_id=tc.id,
-                    provider_response_id=provider_response_id,
-                    latest_response_id=provider_response_id,
-                    metadata={
-                        "step": step,
-                        "output_index": index,
-                        "pending_group_id": pending_group_id,
-                        "root_run_id": context.root_run_id or context.run_id,
-                    },
-                )
-                active_pending_ids.append(queued.task_id)
-                yield factory.create(
-                    "tool_task_queued",
-                    {
-                        "step": step,
-                        "task_id": queued.task_id,
-                        "call_id": tc.id,
-                        "name": name,
-                        "status": queued.status,
-                    },
-                )
-
-            # 结果按模型原始 tool-call 顺序回灌，避免并发完成顺序改变上下文语义。
-            for index, tc in enumerate(response.tool_calls):
-                name = tc.name
-                if index in background_indices:
-                    continue
-                outcome = outcomes[index]
-                if isinstance(outcome, str):
-                    result = outcome
-                    tool_message = await self._apersist_tool_result(
-                        session,
-                        call_id=tc.id,
-                        name=name,
-                        result=result,
-                    )
-                    messages.append(tool_message)
-                    tool_result_messages.append(tool_message)
-                    continue
-
-                tool_result = outcome
-                result = tool_result.text
-                result_content: tuple[ContentBlock, ...] = tuple(tool_result.content)
-                latency_ms = int(tool_result.metadata.get("latency_ms", 0))
-                args = effective_args[index]
-
-                post_decision = await self._adispatch(
-                    POST_TOOL_USE,
-                    session_id=session.id,
-                    matcher_target=name,
-                    payload={
-                        "tool": name,
-                        "params": args,
-                        "result": result,
-                        "latency_ms": latency_ms,
-                        "status": tool_result.status,
-                        "error_code": tool_result.error_code,
-                    },
-                )
-                if post_decision is not None and post_decision.inject_context:
-                    injected = f"[hook:PostToolUse] {post_decision.inject_context}"
-                    result = f"{result}\n\n{injected}" if result else injected
-                    result_content = (*result_content, TextBlock(injected))
-
-                yield factory.create(
-                    "tool_completed",
-                    {
-                        "step": step,
-                        "call_id": tc.id,
-                        "name": name,
-                        "result": result,
-                        "latency_ms": latency_ms,
-                        "status": tool_result.status,
-                        "error_code": tool_result.error_code,
-                        "artifacts": list(tool_result.artifacts),
-                        "content": serialize_content_blocks(result_content),
-                        "metadata": dict(tool_result.metadata),
-                    },
-                )
+        # 结果按模型原始 tool-call 顺序回灌，避免并发完成顺序改变上下文语义。
+        for index, tc in enumerate(response.tool_calls):
+            name = tc.name
+            if index in background_indices:
+                continue
+            call = prepared_calls[index]
+            if call.rejection is not None:
                 tool_message = await self._apersist_tool_result(
-                    session,
+                    turn.session,
                     call_id=tc.id,
                     name=name,
-                    result=result_content,
+                    result=call.rejection.content,
                 )
-                messages.append(tool_message)
+                turn.messages.append(tool_message)
                 tool_result_messages.append(tool_message)
+                continue
 
-            turn_state = response.next_turn_state
-            delta_messages = tool_result_messages
-            if not tool_result_messages and active_pending_ids:
-                content = (response.text or "").strip()
-                yield factory.create(
-                    "run_pending",
+            tool_result = await self.tool_executor.finish(
+                call.invocation, outcomes[index], session_id=turn.session.id,
+            )
+            result = tool_result.text
+            result_content: tuple[ContentBlock, ...] = tuple(tool_result.content)
+            latency_ms = int(tool_result.metadata.get("latency_ms", 0))
+
+            yield turn.events.create(
+                "tool_completed",
+                {
+                    "step": turn.step,
+                    "call_id": tc.id,
+                    "name": name,
+                    "result": result,
+                    "latency_ms": latency_ms,
+                    "status": tool_result.status,
+                    "error_code": tool_result.error_code,
+                    "artifacts": list(tool_result.artifacts),
+                    "content": serialize_content_blocks(result_content),
+                    "metadata": dict(tool_result.metadata),
+                },
+            )
+            tool_message = await self._apersist_tool_result(
+                turn.session,
+                call_id=tc.id,
+                name=name,
+                result=result_content,
+            )
+            turn.messages.append(tool_message)
+            tool_result_messages.append(tool_message)
+
+        turn.model_state = response.next_turn_state
+        turn.delta_messages = tool_result_messages
+        if not tool_result_messages and turn.pending_task_ids:
+            content = (response.text or "").strip()
+            turn.finished = True
+            yield turn.events.create(
+                "run_pending",
+                {
+                    "content": content,
+                    "step": turn.step,
+                    "task_ids": list(turn.pending_task_ids),
+                },
+            )
+            return
+
+    async def _astream_finalize(
+        self,
+        turn: TurnContext,
+        response: ModelResponse,
+    ) -> AsyncIterator[AgentEvent]:
+        """处理待完成任务和 Stop Hook，接受回答或为下一次生成追加提示。"""
+
+        content = (response.text or "").strip()
+        if turn.pending_task_ids:
+            await self._apersist_message(
+                turn.session,
+                Message(role="assistant", content=text_content(content)),
+            )
+            turn.finished = True
+            yield turn.events.create(
+                "run_pending",
+                {
+                    "content": content,
+                    "step": turn.step,
+                    "task_ids": list(turn.pending_task_ids),
+                },
+            )
+            return
+        stop_decision = await self._adispatch(
+            STOP,
+            session_id=turn.session.id,
+            payload={"final_answer": content, "step": turn.step},
+        )
+        if stop_decision is not None:
+            if stop_decision.rewrite_final_answer is not None:
+                content = str(stop_decision.rewrite_final_answer)
+            if stop_decision.block:
+                reason = (
+                    stop_decision.block_reason
+                    or "[hook:Stop] 请改写你的回答"
+                )
+                nudge_message = {
+                    "role": "system",
+                    "content": text_model_content(
+                        f"[hook:Stop] 你刚才的回答被拦截：{reason}。"
+                        "请基于现有上下文重新作答。"
+                    ),
+                }
+                turn.messages.append(nudge_message)
+                turn.model_state = response.next_turn_state
+                turn.delta_messages = [nudge_message]
+                yield turn.events.create(
+                    "hook_blocked",
                     {
-                        "content": content,
-                        "step": step,
-                        "task_ids": list(active_pending_ids),
+                        "event": STOP,
+                        "reason": reason,
+                        "step": turn.step,
                     },
                 )
                 return
 
+        await self._apersist_message(
+            turn.session,
+            Message(role="assistant", content=text_content(content)),
+        )
+        turn.finished = True
+        yield turn.events.create(
+            "run_completed",
+            {"content": content, "step": turn.step},
+        )
+        return
+
+    async def _astream_max_steps(self, turn: TurnContext) -> AsyncIterator[AgentEvent]:
+        """达到步数上限时发布失败事件。"""
+
+        turn.finished = True
         content = f"[已达到最大步数 {self.config.max_steps}，提前结束]"
-        yield factory.create("max_steps", {"content": content})
-        yield factory.create(
+        yield turn.events.create("max_steps", {"content": content})
+        yield turn.events.create(
             "run_failed",
             {
                 "content": content,

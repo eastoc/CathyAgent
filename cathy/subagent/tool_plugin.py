@@ -6,7 +6,6 @@ Phase 3.5 起：execute() 返回前会触发 SubagentStop hook，可改写 final
 from __future__ import annotations
 
 import asyncio
-import functools
 import json
 from pathlib import Path
 from typing import Any
@@ -99,11 +98,8 @@ class SubagentToolPlugin(ToolPlugin):
             raise PluginError(
                 f"{self._subagent.name} 插件不支持的工具: {tool_name}"
             )
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            None,
-            functools.partial(self._subagent.run, params),
-        )
+        # to_thread 会传递 ContextVar，让内部工具调用继承父任务策略与会话。
+        result = await asyncio.to_thread(self._subagent.run, params)
         final = result.final_answer or f"[subagent:{self._subagent.name}] 子任务无输出"
 
         if self._hooks is not None and self._hooks.has_hooks_for(SUBAGENT_STOP):

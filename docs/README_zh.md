@@ -236,6 +236,9 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 - **planner**：把 goal 拆成 3-7 步执行计划。
 - **executor**：每个步骤跑一次内部 ReAct 子循环（带工具）。
 - **replanner**：基于 past_steps 决定 finish（产出最终答案）或 continue（追加新 plan ≤ 4 步）。
+- **次数上限**：`max_iterations` 默认为 8，取值必须是 1 到 16 的整数，统计 Executor 执行计划步骤的次数。
+  达到上限后由程序直接停止，返回已有结果并标记 `status="incomplete"`、`finished=false`。
+  强制收尾不再调用模型，trace 会记录已执行次数和未执行的计划。
 - **隔离保证**：子 agent 不看父 session，最终只把一个 `final_answer` 字符串作为 tool_result 回传。
 
 主 agent 何时该派给 `planner_executor`：任务**复杂、多步、中间产物长**；
@@ -273,6 +276,17 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 | `SubagentStop`     | `SubagentToolPlugin.execute` 之后   | `rewrite_final_answer` |
 | `PreCompact`       | `ContextAssembler._fit_to_budget`   | 仅观测（MVP 不接受改写） |
 | `Notification`     | 任意位置主动调                      | 路由到外部（IM / 邮件） |
+
+主 Agent、`SubagentRunner` 和 `SearchAgent` 共用 `cathy.plugins.ToolExecutor`。
+`prepare()` 统一执行权限 Hook 和参数改写，改写后的参数由 Registry 校验。
+`finish()` 统一派发执行后的审计与上下文注入。被执行前 Hook 阻断的调用不会进入插件，
+也不会触发执行后 Hook。后台工具完成后也会执行 `finish()`，结果保留在任务记录中供续跑使用。
+
+子 Agent 通过 `ToolExecutor.execute()`（同步）或 `aexecute()`（异步）调用工具时，
+会继承父调用的 Hooks、权限配置和会话标识，同时保留自己的 `ToolView` 白名单。
+父、子调用共享调度器的并发及资源限制，`web_search` 显式允许最多 3 个并发调用。
+独立运行时，可以在构造 `ToolExecutor` 时传入 `hooks` 和 `permission_cfg`。
+自定义子 Agent 也应通过这个入口调用工具，以使用同一套执行策略。
 
 ### MVP 默认 hook 组合（`HOOKS_PROFILE: mvp`）
 

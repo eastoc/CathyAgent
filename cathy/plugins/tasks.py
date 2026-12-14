@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from ..contracts import ModelTurnState, ToolInvocation, ToolResult, ToolTaskRecord
@@ -53,6 +53,7 @@ class TaskRegistry:
         latest_response_id: str | None = None,
         metadata: dict[str, Any] | None = None,
         task_id: str | None = None,
+        execute: Callable[[ToolInvocation], Awaitable[ToolResult]] | None = None,
     ) -> ToolTaskRecord:
         """持久化 queued 状态并立即启动后台协程。"""
 
@@ -78,7 +79,7 @@ class TaskRegistry:
         self._notify(record)
 
         task = asyncio.create_task(
-            self._run(record.task_id),
+            self._run(record.task_id, execute=execute),
             name=f"cathy-tool:{record.task_id}",
         )
         self._running[record.task_id] = task
@@ -295,7 +296,12 @@ class TaskRegistry:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _run(self, task_id: str) -> ToolTaskRecord:
+    async def _run(
+        self,
+        task_id: str,
+        *,
+        execute: Callable[[ToolInvocation], Awaitable[ToolResult]] | None = None,
+    ) -> ToolTaskRecord:
         record = await self._arequire(task_id)
         record = await self._atransition(
             record,
@@ -303,7 +309,8 @@ class TaskRegistry:
             started_at=time.time(),
         )
         try:
-            result = await self._scheduler.execute_background(record.invocation)
+            run_tool = execute or self._scheduler.execute_background
+            result = await run_tool(record.invocation)
         except asyncio.CancelledError:
             cancelled = ToolResult.cancelled(
                 call_id=record.invocation.call_id,

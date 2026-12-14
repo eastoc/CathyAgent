@@ -228,27 +228,102 @@ class PlannerExecutorTest(unittest.TestCase):
         self.assertIn("干完了", result.final_answer)
 
     def test_max_iterations_forces_finish(self) -> None:
-        """超过 max_iterations 不再继续；replanner 被强制走 finish 路径。"""
+        """达到上限后直接停止，并保留已完成步骤和剩余计划。"""
         llm = _RoutingLLM(
             planner=[_final("1. a\n2. b\n3. c\n4. d\n5. e")],
             executor=[_final(f"r{i}") for i in range(5)],
             replanner=[
-                # 前 N 次都说 continue，等到 max_iter 触发后强制 finish
                 _final('{"action":"continue","plan":["继续 a"]}'),
                 _final('{"action":"continue","plan":["继续 b"]}'),
-                _final('{"action":"finish","response":"被迫总结"}'),
+                _final('{"action":"continue","plan":["继续 c"]}'),
             ],
         )
         pe = PlannerExecutorSubagent(
             llm=llm,
             tools=_build_view(),
             executor_step_max=2,
-            default_max_iterations=2,  # 小阈值触发兜底
+            default_max_iterations=2,
         )
         result = pe.run({"goal": "无限任务"})
-        self.assertTrue(result.finished)
-        # iteration=2 时 replanner 进入 finish 分支
-        self.assertEqual(result.final_answer, "被迫总结")
+        self.assertFalse(result.finished)
+        self.assertEqual(result.status, "incomplete")
+        self.assertEqual(
+            [call["node"] for call in llm.call_log],
+            ["planner", "executor", "executor"],
+        )
+        self.assertIn("已达到最大执行次数 2", result.final_answer)
+        self.assertIn("r0", result.final_answer)
+        self.assertIn("r1", result.final_answer)
+        self.assertNotIn("r2", result.final_answer)
+        self.assertEqual(result.trace[-1]["type"], "max_iterations")
+        self.assertEqual(result.trace[-1]["remaining_plan"], ["c", "d", "e"])
+
+    def test_continual_replanning_cannot_exceed_explicit_limit(self) -> None:
+        for limit in (1, 2, 16):
+            with self.subTest(limit=limit):
+                llm = _RoutingLLM(
+                    planner=[_final("1. 探索")],
+                    executor=[_final(f"result-{i}") for i in range(limit + 2)],
+                    replanner=[
+                        _final('{"action":"continue","plan":["继续探索"]}')
+                        for _ in range(limit + 2)
+                    ],
+                )
+                result = self._build_pe(llm).run({"goal": "test", "max_iterations": limit})
+                nodes = [call["node"] for call in llm.call_log]
+                self.assertEqual(nodes.count("executor"), limit)
+                self.assertEqual(nodes.count("replanner"), limit - 1)
+                self.assertFalse(result.finished)
+                self.assertEqual(result.status, "incomplete")
+                self.assertEqual(result.trace[-1]["iterations"], limit)
+
+    def test_executor_refuses_to_run_after_limit(self) -> None:
+        llm = _RoutingLLM(planner=[], executor=[], replanner=[])
+        state = self._build_pe(llm)._executor_node({
+            "goal": "test", "plan": ["不能再执行"], "past_steps": [],
+            "iterations": 2, "max_iterations": 2, "trace": [],
+        })
+        self.assertEqual(llm.call_log, [])
+        self.assertEqual(state["stop_reason"], "max_iterations")
+        self.assertEqual(state["iterations"], 2)
+        self.assertEqual(self._build_pe(llm)._route_after_executor(state), "end")
+
+    def test_replan_router_ends_when_budget_is_exhausted(self) -> None:
+        llm = _RoutingLLM(planner=[], executor=[], replanner=[])
+        route = self._build_pe(llm)._route_after_replan({
+            "plan": ["继续"], "response": "", "iterations": 2, "max_iterations": 2,
+        })
+        self.assertEqual(route, "end")
+
+    def test_empty_replan_ends_without_an_empty_executor_loop(self) -> None:
+        llm = _RoutingLLM(
+            planner=[_final("1. 探索")], executor=[_final("已有线索")],
+            replanner=[_final('{"action":"continue","plan":["  "]}')],
+        )
+        result = self._build_pe(llm).run({"goal": "test"})
+        self.assertEqual(
+            [call["node"] for call in llm.call_log], ["planner", "executor", "replanner"],
+        )
+        self.assertIn("已有线索", result.final_answer)
+
+    def test_direct_run_rejects_invalid_limits_before_model_call(self) -> None:
+        llm = _RoutingLLM(planner=[], executor=[], replanner=[])
+        pe = self._build_pe(llm)
+        for limit in (0, -1, 17, True, 1.5, float("nan"), float("inf"), "2", None):
+            with self.subTest(limit=limit):
+                result = pe.run({"goal": "test", "max_iterations": limit})
+                self.assertFalse(result.finished)
+                self.assertEqual(result.status, "failed")
+                self.assertIn("max_iterations", result.final_answer)
+        self.assertEqual(llm.call_log, [])
+
+    def test_constructor_rejects_invalid_default_limits(self) -> None:
+        llm = _RoutingLLM(planner=[], executor=[], replanner=[])
+        for limit in (0, -1, 17, True):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                PlannerExecutorSubagent(
+                    llm=llm, tools=_build_view(), default_max_iterations=limit,
+                )
 
 
 class PlannerExecutorAsToolTest(unittest.TestCase):
@@ -277,6 +352,43 @@ class PlannerExecutorAsToolTest(unittest.TestCase):
         self.assertEqual(payload["subagent"], "planner_executor")
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["final_answer"], "ok")
+
+    def test_exhausted_limit_is_reported_as_incomplete_to_parent(self) -> None:
+        from cathy.subagent import SubagentToolPlugin, build_subagent_tool_manifest
+
+        llm = _RoutingLLM(
+            planner=[_final("1. a\n2. b")], executor=[_final("完成 a")], replanner=[],
+        )
+        pe = PlannerExecutorSubagent(llm=llm, tools=_build_view())
+        registry = PluginRegistry(plugins_dirs=[])
+        registry.register_internal_plugin(
+            build_subagent_tool_manifest(pe), SubagentToolPlugin(pe),
+        )
+        payload = json.loads(registry.call("planner_executor", {
+            "goal": "test", "max_iterations": 1,
+        }))
+        self.assertEqual(payload["status"], "incomplete")
+        self.assertFalse(payload["finished"])
+        self.assertIn("完成 a", payload["final_answer"])
+        self.assertEqual(payload["trace"][-1]["max_iterations"], 1)
+
+    def test_integer_valued_json_number_matches_tool_schema(self) -> None:
+        from cathy.subagent import SubagentToolPlugin, build_subagent_tool_manifest
+
+        llm = _RoutingLLM(
+            planner=[_final("1. a\n2. b\n3. c")],
+            executor=[_final("a done"), _final("b done")], replanner=[],
+        )
+        pe = PlannerExecutorSubagent(llm=llm, tools=_build_view())
+        registry = PluginRegistry(plugins_dirs=[])
+        registry.register_internal_plugin(
+            build_subagent_tool_manifest(pe), SubagentToolPlugin(pe),
+        )
+        payload = json.loads(registry.call("planner_executor", {
+            "goal": "test", "max_iterations": 2.0,
+        }))
+        self.assertEqual(payload["status"], "incomplete")
+        self.assertEqual([call["node"] for call in llm.call_log].count("executor"), 2)
 
 
 if __name__ == "__main__":

@@ -12,10 +12,11 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from ..contracts import ModelClient, ModelTool, ModelToolCall
-from ..contracts.content import text_model_content
+from ..contracts import ModelClient, ModelTool, ModelToolCall, ToolInvocation
+from ..contracts.content import serialize_content_blocks, text_model_content
 from ..llm_errors import LLMCallError
 from ..model_clients import generate_model_response
+from ..plugins.executor import ToolExecutor
 from .base import SubagentResult
 
 
@@ -31,6 +32,7 @@ def _tool_calls_to_dicts(tool_calls: tuple[ModelToolCall, ...]) -> list[dict]:
             "name": tc.name,
             "arguments": dict(tc.arguments),
             "raw_arguments": tc.raw_arguments,
+            "async_execution": tc.async_execution,
         }
         for tc in tool_calls
     ]
@@ -54,6 +56,7 @@ class SubagentRunner:
     ) -> None:
         self.llm = llm
         self.tools = tools
+        self.tool_executor = ToolExecutor(tools)
         self.system_prompt = system_prompt
         self.max_steps = max(1, int(max_steps))
 
@@ -113,7 +116,11 @@ class SubagentRunner:
                 args = dict(tc.arguments)
                 result.add("tool_call", {"step": step, "name": name, "args": args})
 
-                output = self.tools.call(name, args)
+                tool_result = self.tool_executor.execute(
+                    ToolInvocation(call_id=tc.id, name=name, arguments=args),
+                    async_execution=tc.async_execution,
+                )
+                output = tool_result.text
 
                 result.add(
                     "tool_result",
@@ -121,7 +128,7 @@ class SubagentRunner:
                 )
                 tool_message = {
                     "role": "tool",
-                    "content": text_model_content(output),
+                    "content": serialize_content_blocks(tool_result.content),
                     "tool_call_id": tc.id,
                     "name": name,
                 }

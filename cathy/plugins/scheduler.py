@@ -28,6 +28,12 @@ class ToolScheduler:
         self._registry = registry
         self._loop_states: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
+    def for_tools(self, registry: Any) -> ToolScheduler:
+        """更换可见工具视图，同时共享同一事件循环中的并发与资源限制。"""
+        scheduler = ToolScheduler(registry)
+        scheduler._loop_states = self._loop_states
+        return scheduler
+
     async def execute(self, invocation: ToolInvocation) -> ToolResult:
         policy = self.get_policy(invocation.name)
         if policy.mode == "background":
@@ -137,9 +143,15 @@ class ToolScheduler:
             )
 
         acall = getattr(self._registry, "acall", None)
-        if not callable(acall):
-            raise TypeError("工具 Registry 必须提供 acall_result() 或 acall()")
-        output = await acall(invocation.name, dict(invocation.arguments))
+        if callable(acall):
+            output = await acall(invocation.name, dict(invocation.arguments))
+        else:
+            call = getattr(self._registry, "call", None)
+            if not callable(call):
+                raise TypeError("工具 Registry 必须提供 acall_result()、acall() 或 call()")
+            output = await asyncio.to_thread(
+                call, invocation.name, dict(invocation.arguments),
+            )
         return ToolResult.succeeded(
             call_id=invocation.call_id,
             tool_name=invocation.name,

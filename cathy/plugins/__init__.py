@@ -10,6 +10,7 @@ from .base import PluginError, ToolPlugin
 from .manifest import Execution, PluginManifest, ToolSpec
 from .registry import PluginRegistry, ToolDescriptor, ToolView, build_tool_catalog
 from .scheduler import ToolScheduler
+from .executor import PreparedToolCall, ToolExecutor
 from .tasks import TaskRegistry
 
 __all__ = [
@@ -17,7 +18,9 @@ __all__ = [
     "PluginError",
     "PluginManifest",
     "PluginRegistry",
+    "PreparedToolCall",
     "ToolDescriptor",
+    "ToolExecutor",
     "ToolPlugin",
     "ToolSpec",
     "ToolScheduler",

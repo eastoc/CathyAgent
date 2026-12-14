@@ -9,9 +9,11 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
+from cathy.contracts import ToolInvocation
 from cathy.contracts.content import text_model_content
 from cathy.llm_errors import AgentFailure, LLMCallError
 from cathy.model_clients import generate_model_response
+from cathy.plugins.executor import ToolExecutor
 from cathy.subagent import Subagent, SubagentResult
 
 
@@ -150,6 +152,7 @@ class SearchAgent(Subagent):
     def __init__(self, *, llm: Any, tools: Any) -> None:
         self.llm = llm
         self.tools = tools
+        self.tool_executor = ToolExecutor(tools)
         self._graph = self._build_graph()
 
     def run(self, params: dict[str, Any]) -> SubagentResult:
@@ -222,18 +225,20 @@ class SearchAgent(Subagent):
         return asyncio.run(self._search_queries_async(queries, max_results=max_results))
 
     async def _search_queries_async(self, queries: list[str], *, max_results: int) -> list[tuple[str, str]]:
-        async def run_one(query: str) -> tuple[str, str]:
+        async def run_one(index: int, query: str) -> tuple[str, str]:
             try:
-                raw = await asyncio.to_thread(
-                    self.tools.call,
-                    "web_search",
-                    {"query": query, "max_results": max_results},
+                result = await self.tool_executor.aexecute(
+                    ToolInvocation(
+                        call_id=f"search_{index}",
+                        name="web_search",
+                        arguments={"query": query, "max_results": max_results},
+                    ),
                 )
-                return query, str(raw)
+                return query, result.text
             except Exception as exc:
                 return query, f"[ToolError:web_search] {type(exc).__name__}: {exc}"
 
-        return await asyncio.gather(*(run_one(query) for query in queries))
+        return await asyncio.gather(*(run_one(i, query) for i, query in enumerate(queries)))
 
     def _node_select_relevant(self, state: SearchState) -> SearchState:
         candidates = state.get("candidates") or []

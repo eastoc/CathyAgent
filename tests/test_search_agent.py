@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from subagents.search_agent import SearchAgent  # noqa: E402
+from cathy.contracts import ToolExecutionPolicy  # noqa: E402
 
 
 def _make_response(text: str) -> SimpleNamespace:
@@ -58,6 +59,9 @@ class _SlowTools:
     def __init__(self, delay: float = 0.2) -> None:
         self.delay = delay
 
+    def get_execution_policy(self, tool_name: str) -> ToolExecutionPolicy:
+        return ToolExecutionPolicy(max_concurrency=3)
+
     def call(self, tool_name: str, params: dict[str, Any]) -> str:
         time.sleep(self.delay)
         query = params["query"]
@@ -89,7 +93,7 @@ class SearchAgentTest(unittest.TestCase):
 
         self.assertTrue(result.finished)
         self.assertEqual([c["tool"] for c in tools.calls], ["web_search", "web_search"])
-        self.assertEqual(
+        self.assertCountEqual(
             [c["params"]["query"] for c in tools.calls],
             ["OpenAI max_completion_tokens unsupported max_tokens", "unrelated query"],
         )

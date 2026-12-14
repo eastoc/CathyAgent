@@ -12,7 +12,7 @@
 - **executor**：取 plan[0]，跑一个迷你 ReAct 子循环（带 tools）完成这一步；产出 (step, result) 进 past_steps，从 plan 弹出。
   仍有步骤就继续自循环；plan 走完才交给 replanner。
 - **replanner**：基于 goal + past_steps，要么 finish 给最终答案，要么 continue 给一段补充 plan（≤ 4 步）回到 executor。
-- **iterations 兜底**：达到 max_iterations 时 replanner 被强制走 finish 路径。
+- **iterations 上限**：达到 max_iterations 后由程序直接结束，保留部分结果并标记 incomplete。
 
 子 agent 不会看到父 session 历史；返回的 `response` 由父 agent 作为 tool_result 收回。
 """
@@ -43,6 +43,7 @@ class PEState(TypedDict, total=False):
     response: str
     iterations: int
     max_iterations: int
+    stop_reason: str
     trace: list[dict]
 
 
@@ -149,6 +150,17 @@ def _llm_text(llm: Any, system: str, user: str) -> str:
     return (response.text or "").strip()
 
 
+def _validate_max_iterations(value: Any) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not 1 <= value <= 16
+        or int(value) != value
+    ):
+        raise ValueError(f"max_iterations 必须是 1 到 16 之间的整数，得到 {value!r}")
+    return int(value)
+
+
 # ---------- Subagent 实现 ----------
 
 class PlannerExecutorSubagent(Subagent):
@@ -193,7 +205,7 @@ class PlannerExecutorSubagent(Subagent):
         self._llm = llm
         self._tools = tools
         self._executor_step_max = max(1, int(executor_step_max))
-        self._default_max_iterations = max(1, int(default_max_iterations))
+        self._default_max_iterations = _validate_max_iterations(default_max_iterations)
         self._graph = self._build_graph()
 
     # -------- 节点实现 -------- #
@@ -215,6 +227,8 @@ class PlannerExecutorSubagent(Subagent):
         }
 
     def _executor_node(self, state: PEState) -> PEState:
+        if int(state.get("iterations") or 0) >= self._max_iter_from_state(state):
+            return self._stop_at_iteration_limit(state)
         plan = list(state.get("plan") or [])
         past_steps = list(state.get("past_steps") or [])
         if not plan:
@@ -258,22 +272,17 @@ class PlannerExecutorSubagent(Subagent):
         past_steps = list(state.get("past_steps") or [])
         plan = list(state.get("plan") or [])
 
-        # 强制结束条件：迭代上限到达，或者计划已空
-        if iterations >= max_iter or not plan:
-            user = (
-                f"原始目标：{state['goal']}\n\n"
-                f"已完成步骤：\n{_format_past_steps(past_steps)}\n\n"
-                f"请基于以上信息，输出 JSON：\n"
-                f'{{"action":"finish","response":"<对原始目标的中文最终回答>"}}'
-            )
-        else:
-            user = (
-                f"原始目标：{state['goal']}\n\n"
-                f"已完成步骤：\n{_format_past_steps(past_steps)}\n\n"
-                f"剩余计划：\n"
-                + "\n".join(f"- {s}" for s in plan)
-                + "\n\n请输出决策 JSON。"
-            )
+        # 不再依赖模型遵守终止提示，也不为强制收尾额外调用模型。
+        if iterations >= max_iter:
+            return self._stop_at_iteration_limit(state)
+
+        remaining_plan = "\n".join(f"- {step}" for step in plan) or "(无剩余步骤)"
+        user = (
+            f"原始目标：{state['goal']}\n\n"
+            f"已完成步骤：\n{_format_past_steps(past_steps)}\n\n"
+            f"剩余计划：\n{remaining_plan}\n\n"
+            f"剩余可执行次数：{max_iter - iterations}\n\n请输出决策 JSON。"
+        )
 
         raw = _llm_text(self._llm, _REPLANNER_SYSTEM, user)
         decision = _parse_replan_json(raw)
@@ -293,14 +302,16 @@ class PlannerExecutorSubagent(Subagent):
         if decision and decision.get("action") == "continue":
             new_plan = decision.get("plan") or []
             if isinstance(new_plan, list) and all(isinstance(x, str) for x in new_plan):
-                return {
-                    **state,
-                    "plan": [s.strip() for s in new_plan if s.strip()][:4],
-                    "past_steps": past_steps,
-                    "trace": trace,
-                }
+                new_plan = [s.strip() for s in new_plan if s.strip()][:4]
+                if new_plan:
+                    return {
+                        **state,
+                        "plan": new_plan,
+                        "past_steps": past_steps,
+                        "trace": trace,
+                    }
 
-        # 解析失败 / iterations 用尽：直接综合现有 past_steps 作为 response
+        # 解析失败或补充计划为空时收尾，避免空计划在图中反复流转。
         return {
             **state,
             "response": self._fallback_synthesis(past_steps),
@@ -310,6 +321,8 @@ class PlannerExecutorSubagent(Subagent):
         }
 
     def _route_after_executor(self, state: PEState) -> str:
+        if state.get("stop_reason"):
+            return "end"
         # plan 还有剩 → 继续 executor；否则交给 replanner 决策。
         # 同时检查 iterations 上限，防止 plan 异常变长导致死循环。
         plan = state.get("plan") or []
@@ -320,7 +333,33 @@ class PlannerExecutorSubagent(Subagent):
         return "replanner"
 
     def _route_after_replan(self, state: PEState) -> str:
-        return "end" if state.get("response") else "executor"
+        if (
+            state.get("response")
+            or state.get("stop_reason")
+            or int(state.get("iterations") or 0) >= self._max_iter_from_state(state)
+            or not state.get("plan")
+        ):
+            return "end"
+        return "executor"
+
+    def _stop_at_iteration_limit(self, state: PEState) -> PEState:
+        max_iter = self._max_iter_from_state(state)
+        trace = list(state.get("trace") or [])
+        trace.append({
+            "type": "max_iterations",
+            "iterations": int(state.get("iterations") or 0),
+            "max_iterations": max_iter,
+            "remaining_plan": list(state.get("plan") or []),
+        })
+        return {
+            **state,
+            "stop_reason": "max_iterations",
+            "response": (
+                f"[planner_executor] 已达到最大执行次数 {max_iter}，任务尚未完成。\n\n"
+                + self._fallback_synthesis(list(state.get("past_steps") or []))
+            ),
+            "trace": trace,
+        }
 
     @staticmethod
     def _fallback_synthesis(past_steps: list[dict]) -> str:
@@ -330,9 +369,7 @@ class PlannerExecutorSubagent(Subagent):
 
     @staticmethod
     def _max_iter_from_state(state: PEState) -> int:
-        # default_max_iterations 由实例属性提供；这里通过 trace[0] 注入太重，简化：
-        # iterations 上限统一用 16 作硬上界，软上限通过实例 default_max_iterations 在 run() 里写入 state 即可。
-        return int(state.get("max_iterations") or 8)
+        return _validate_max_iterations(state.get("max_iterations", 8))
 
     # -------- 图装配 + 入口 -------- #
 
@@ -346,7 +383,7 @@ class PlannerExecutorSubagent(Subagent):
         builder.add_conditional_edges(
             "executor",
             self._route_after_executor,
-            {"executor": "executor", "replanner": "replanner"},
+            {"executor": "executor", "replanner": "replanner", "end": END},
         )
         builder.add_conditional_edges(
             "replanner",
@@ -357,7 +394,17 @@ class PlannerExecutorSubagent(Subagent):
 
     def run(self, params: dict[str, Any]) -> SubagentResult:
         goal = str(params["goal"])
-        max_iter = int(params.get("max_iterations") or self._default_max_iterations)
+        try:
+            max_iter = _validate_max_iterations(
+                params.get("max_iterations", self._default_max_iterations)
+            )
+        except ValueError as exc:
+            return SubagentResult(
+                final_answer=f"[planner_executor] 参数错误: {exc}",
+                finished=False,
+                status="failed",
+                failure=_subagent_failure(exc, stage="planner_executor"),
+            )
 
         initial: PEState = {
             "goal": goal,
@@ -381,10 +428,12 @@ class PlannerExecutorSubagent(Subagent):
                 failure=failure,
             )
 
+        limit_reached = final_state.get("stop_reason") == "max_iterations"
         result = SubagentResult(
             final_answer=str(final_state.get("response") or "").strip()
             or self._fallback_synthesis(list(final_state.get("past_steps") or [])),
-            finished=bool(final_state.get("response")),
+            finished=bool(final_state.get("response")) and not limit_reached,
+            status="incomplete" if limit_reached else "ok",
             trace=list(final_state.get("trace") or []),
         )
         return result
