@@ -6,6 +6,7 @@ import asyncio
 import functools
 import json
 import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -248,8 +249,12 @@ class SessionStore:
     # ---------- Message CRUD ---------- #
 
     def append_message(self, session_id: str, message: Message) -> None:
+        with self._conn:
+            self._insert_message(session_id, message)
+
+    def _insert_message(self, session_id: str, message: Message) -> int:
         now = message.created_at or _now_iso()
-        self._conn.execute(
+        cursor = self._conn.execute(
             "INSERT INTO messages "
             "(session_id, role, content_json, metadata_json, tool_calls_json, "
             "tool_call_id, name, reasoning, created_at) "
@@ -274,7 +279,7 @@ class SessionStore:
             "UPDATE sessions SET updated_at = ? WHERE id = ?",
             (now, session_id),
         )
-        self._conn.commit()
+        return int(cursor.lastrowid)
 
     def _load_messages(self, session_id: str) -> list[Message]:
         rows = self._conn.execute(
@@ -283,27 +288,75 @@ class SessionStore:
             "FROM messages WHERE session_id = ? ORDER BY id ASC",
             (session_id,),
         ).fetchall()
-        out: list[Message] = []
-        for r in rows:
-            raw_content = json.loads(r["content_json"])
-            if not isinstance(raw_content, list):
-                raise ValueError("messages.content_json 必须是 JSON 数组")
-            raw_metadata = json.loads(r["metadata_json"] or "{}")
-            if not isinstance(raw_metadata, dict):
-                raise ValueError("messages.metadata_json 必须是 JSON 对象")
-            out.append(
-                Message(
-                    role=r["role"],
-                    content=deserialize_content_blocks(raw_content),
-                    metadata=raw_metadata,
-                    tool_calls=json.loads(r["tool_calls_json"]) if r["tool_calls_json"] else None,
-                    tool_call_id=r["tool_call_id"],
-                    name=r["name"],
-                    reasoning=r["reasoning"],
-                    created_at=r["created_at"],
-                )
+        return [self._message_from_row(row) for row in rows]
+
+    @staticmethod
+    def _message_from_row(row: sqlite3.Row) -> Message:
+        raw_content = json.loads(row["content_json"])
+        if not isinstance(raw_content, list):
+            raise ValueError("messages.content_json 必须是 JSON 数组")
+        raw_metadata = json.loads(row["metadata_json"] or "{}")
+        if not isinstance(raw_metadata, dict):
+            raise ValueError("messages.metadata_json 必须是 JSON 对象")
+        return Message(
+            role=row["role"],
+            content=deserialize_content_blocks(raw_content),
+            metadata=raw_metadata,
+            tool_calls=json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else None,
+            tool_call_id=row["tool_call_id"],
+            name=row["name"],
+            reasoning=row["reasoning"],
+            created_at=row["created_at"],
+        )
+
+    def record_tool_task_result(self, session_id: str, task_id: str) -> Message:
+        """原子写入后台结果和任务标记，重试时返回同一条已持久化消息。"""
+        with self._conn:
+            # 先取得写锁，使不同连接对同一任务的检查与写入也串行执行。
+            self._conn.execute("BEGIN IMMEDIATE")
+            task = self.load_tool_task(task_id)
+            if task is None:
+                raise KeyError(f"工具任务不存在: {task_id}")
+            if task.session_id != session_id:
+                raise ValueError("工具任务不属于当前 session")
+            if task.result is None or task.status not in {
+                "succeeded", "failed", "timed_out", "cancelled",
+            }:
+                raise RuntimeError(f"工具任务尚无终态结果: {task_id}")
+            call_id = task.provider_call_id or task.invocation.call_id
+            metadata = dict(task.metadata)
+            if metadata.get("continuation_message_persisted"):
+                message_id = metadata.get("continuation_message_id")
+                if message_id is not None:
+                    row = self._conn.execute(
+                        "SELECT * FROM messages WHERE id = ? AND session_id = ?",
+                        (message_id, session_id),
+                    ).fetchone()
+                else:
+                    # 兼容尚未保存 message_id 的旧任务记录。
+                    row = self._conn.execute(
+                        "SELECT * FROM messages WHERE session_id = ? AND role = 'tool' "
+                        "AND tool_call_id = ? AND name = ? ORDER BY id DESC LIMIT 1",
+                        (session_id, call_id, task.invocation.name),
+                    ).fetchone()
+                if row is None:
+                    raise RuntimeError(f"任务已标记写入但对应消息不存在: {task_id}")
+                return self._message_from_row(row)
+
+            message = Message(
+                role="tool", content=task.result.content, tool_call_id=call_id,
+                name=task.invocation.name, metadata={"tool_task_id": task_id},
             )
-        return out
+            message_id = self._insert_message(session_id, message)
+            metadata.update(
+                continuation_message_persisted=True,
+                continuation_message_id=message_id,
+            )
+            self._conn.execute(
+                "UPDATE tool_tasks SET metadata_json = ?, updated_at = ? WHERE task_id = ?",
+                (json.dumps(metadata, ensure_ascii=False, sort_keys=True), time.time(), task_id),
+            )
+            return message
 
     # ---------- Run Journal ---------- #
 
@@ -801,6 +854,9 @@ class AsyncSessionStore:
 
     async def aappend_message(self, session_id: str, message: Message) -> None:
         await self._call("append_message", session_id, message)
+
+    async def arecord_tool_task_result(self, session_id: str, task_id: str) -> Message:
+        return await self._call("record_tool_task_result", session_id, task_id)
 
     async def acreate_run(self, run: RunRecord) -> None:
         await self._call("create_run", run)

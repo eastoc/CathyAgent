@@ -10,6 +10,7 @@ tests/*
 tests/**
 !tests/test_tool_executor.py
 !tests/test_agent_flow.py
+!tests/test_message_recorder.py
 !simulation/mujoco/vla/tests/
 !simulation/mujoco/vla/tests/*.py
 /data/**

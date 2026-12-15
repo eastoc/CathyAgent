@@ -12,7 +12,7 @@ import asyncio
 import weakref
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Callable
 
 from .contracts import (
     AgentEvent,
@@ -30,10 +30,7 @@ from .contracts import (
 )
 from .contracts.content import (
     ContentBlock,
-    coerce_content_blocks,
     serialize_content_blocks,
-    text_content,
-    text_model_content,
 )
 from .context import ContextAssembler
 from .hooks import (
@@ -52,7 +49,8 @@ from .plugins import (
     ToolExecutor,
     ToolScheduler,
 )
-from .session.models import Message, Session
+from .session.models import Session
+from .session.recorder import MessageRecorder
 from .session.store import AsyncSessionStore, SessionStore
 from .turn import Continuation, TurnContext
 from .turn import EventFactory as _EventFactory
@@ -71,19 +69,6 @@ class AgentTrace:
 
     def add(self, step_type: str, payload: dict) -> None:
         self.steps.append({"type": step_type, **payload})
-
-
-def _model_tool_calls_to_dicts(tool_calls: tuple[ModelToolCall, ...]) -> list[dict]:
-    return [
-        {
-            "id": tc.id,
-            "name": tc.name,
-            "arguments": dict(tc.arguments),
-            "raw_arguments": tc.raw_arguments,
-            "async_execution": tc.async_execution,
-        }
-        for tc in tool_calls
-    ]
 
 
 class Agent:
@@ -107,6 +92,7 @@ class Agent:
         self.tools = tools
         self.assembler = assembler
         self.store = store
+        self.recorder = MessageRecorder(store)
         self.config = config or AgentConfig()
         self._on_event = on_event or (lambda _t, _p: None)
         self.hooks = hooks
@@ -314,44 +300,30 @@ class Agent:
         )
         await self._arecord_event(event)
         yield event
-        turn_state, tool_message = await self.task_registry.abuild_model_continuation(
-            task_id
-        )
-        # Responses API 可以仅凭 previous_response_id 续跑；DeepSeek/Qwen 等
-        # Chat Completions 是无状态接口，必须同时在本地历史中保留 tool result。
-        # 标记持久化状态，避免 continuation 重试时重复插入同一条工具消息。
-        if not record.metadata.get("continuation_message_persisted"):
-            assert record.result is not None
-            tool_message = await self._apersist_tool_result(
-                session,
-                call_id=record.provider_call_id or record.invocation.call_id,
-                name=record.invocation.name,
-                result=record.result.content,
-            )
-            record = await self.task_registry.aupdate_metadata(
-                task_id,
-                continuation_message_persisted=True,
-            )
-        pending_group_id = str(
-            record.metadata.get("pending_group_id") or record.run_id
-        )
-        siblings = await self.task_registry.alist(session_id=record.session_id)
-        remaining_task_ids = [
-            sibling.task_id
-            for sibling in siblings
-            if sibling.task_id != task_id
-            and sibling.status != "orphaned"
-            and not sibling.metadata.get("continuation_delivered")
-            and str(
-                sibling.metadata.get("pending_group_id") or sibling.run_id
-            )
-            == pending_group_id
-        ]
-
         terminal_type: str | None = None
         lock = self._get_session_lock(session.id)
         async with lock:
             try:
+                # 等待锁期间其他续跑可能已交付结果，取最新任务状态再决定是否执行。
+                record = await self.task_registry.aget(task_id)
+                assert record is not None
+                if record.metadata.get("continuation_delivered"):
+                    raise RuntimeError(f"工具任务结果已经续传: {task_id}")
+                turn_state, _ = await self.task_registry.abuild_model_continuation(task_id)
+                tool_message = await self.recorder.record_continuation(session, record)
+                pending_group_id = str(
+                    record.metadata.get("pending_group_id") or record.run_id
+                )
+                siblings = await self.task_registry.alist(session_id=record.session_id)
+                remaining_task_ids = [
+                    sibling.task_id
+                    for sibling in siblings
+                    if sibling.task_id != task_id
+                    and sibling.status != "orphaned"
+                    and not sibling.metadata.get("continuation_delivered")
+                    and str(sibling.metadata.get("pending_group_id") or sibling.run_id)
+                    == pending_group_id
+                ]
                 async for event in self._astream_locked(
                     session,
                     None,
@@ -364,6 +336,12 @@ class Agent:
                     await self._arecord_event(event)
                     self._notify_legacy(event)
                     yield event
+                if terminal_type in {"run_completed", "run_pending"}:
+                    await self.task_registry.aupdate_metadata(
+                        task_id,
+                        continuation_delivered=True,
+                        continuation_run_id=run_context.run_id,
+                    )
             except asyncio.CancelledError:
                 event = factory.create(
                     "run_cancelled",
@@ -387,13 +365,6 @@ class Agent:
                 self._notify_legacy(event)
                 yield event
                 raise
-
-        if terminal_type in {"run_completed", "run_pending"}:
-            await self.task_registry.aupdate_metadata(
-                task_id,
-                continuation_delivered=True,
-                continuation_run_id=run_context.run_id,
-            )
 
     async def astream(
         self,
@@ -529,17 +500,11 @@ class Agent:
                 },
             )
 
-            user_msg = Message(
-                role="user",
-                content=turn.request.content,
-                metadata=dict(turn.request.metadata),
-            )
-            await self._apersist_message(turn.session, user_msg)
+            await self.recorder.record_user(turn, turn.request)
 
             if decision is not None and decision.block:
                 reason = decision.block_reason or "[hook:UserPromptSubmit] 已阻断"
-                blocked_msg = Message(role="assistant", content=text_content(reason))
-                await self._apersist_message(turn.session, blocked_msg)
+                await self.recorder.record_final(turn, reason)
                 yield turn.events.create(
                     "hook_blocked",
                     {"event": USER_PROMPT_SUBMIT, "reason": reason},
@@ -550,13 +515,8 @@ class Agent:
 
             turn.messages = await self.assembler.aassemble(turn.session)
             if decision is not None and decision.inject_context:
-                turn.messages.append(
-                    {
-                        "role": "system",
-                        "content": text_model_content(
-                            f"[hook:UserPromptSubmit] {decision.inject_context}"
-                        ),
-                    }
+                self.recorder.inject_context(
+                    turn, f"[hook:UserPromptSubmit] {decision.inject_context}",
                 )
         else:
             turn.model_state, turn.delta_messages, turn.pending_task_ids = continuation
@@ -644,10 +604,7 @@ class Agent:
                 raise RuntimeError("模型事件流结束但没有完整 response")
         except LLMCallError as exc:
             content = _llm_error_message(exc)
-            await self._apersist_message(
-                turn.session,
-                Message(role="assistant", content=text_content(content)),
-            )
+            await self.recorder.record_final(turn, content)
             yield turn.events.create(
                 "llm_error",
                 {
@@ -690,16 +647,7 @@ class Agent:
     ) -> AsyncIterator[AgentEvent]:
         """经共享执行器调度工具、排队后台任务，并按模型调用顺序写回结果。"""
 
-        assistant_msg = Message(
-            role="assistant",
-            content=text_content(response.text or ""),
-            tool_calls=_model_tool_calls_to_dicts(response.tool_calls),
-            reasoning=response.reasoning,
-        )
-        await self._apersist_message(turn.session, assistant_msg)
-        turn.messages.append(assistant_msg.to_model_dict())
-
-        tool_result_messages: list[dict[str, Any]] = []
+        await self.recorder.record_assistant(turn, response)
         prepared: list[int] = []
         background_prepared: list[int] = []
         background_indices: set[int] = set()
@@ -808,14 +756,7 @@ class Agent:
                 continue
             call = prepared_calls[index]
             if call.rejection is not None:
-                tool_message = await self._apersist_tool_result(
-                    turn.session,
-                    call_id=tc.id,
-                    name=name,
-                    result=call.rejection.content,
-                )
-                turn.messages.append(tool_message)
-                tool_result_messages.append(tool_message)
+                await self.recorder.record_tool_result(turn, tc, call.rejection)
                 continue
 
             tool_result = await self.tool_executor.finish(
@@ -840,18 +781,10 @@ class Agent:
                     "metadata": dict(tool_result.metadata),
                 },
             )
-            tool_message = await self._apersist_tool_result(
-                turn.session,
-                call_id=tc.id,
-                name=name,
-                result=result_content,
-            )
-            turn.messages.append(tool_message)
-            tool_result_messages.append(tool_message)
+            await self.recorder.record_tool_result(turn, tc, tool_result)
 
         turn.model_state = response.next_turn_state
-        turn.delta_messages = tool_result_messages
-        if not tool_result_messages and turn.pending_task_ids:
+        if not turn.delta_messages and turn.pending_task_ids:
             content = (response.text or "").strip()
             turn.finished = True
             yield turn.events.create(
@@ -873,10 +806,7 @@ class Agent:
 
         content = (response.text or "").strip()
         if turn.pending_task_ids:
-            await self._apersist_message(
-                turn.session,
-                Message(role="assistant", content=text_content(content)),
-            )
+            await self.recorder.record_final(turn, content)
             turn.finished = True
             yield turn.events.create(
                 "run_pending",
@@ -900,16 +830,13 @@ class Agent:
                     stop_decision.block_reason
                     or "[hook:Stop] 请改写你的回答"
                 )
-                nudge_message = {
-                    "role": "system",
-                    "content": text_model_content(
-                        f"[hook:Stop] 你刚才的回答被拦截：{reason}。"
-                        "请基于现有上下文重新作答。"
-                    ),
-                }
-                turn.messages.append(nudge_message)
+                self.recorder.inject_context(
+                    turn,
+                    f"[hook:Stop] 你刚才的回答被拦截：{reason}。"
+                    "请基于现有上下文重新作答。",
+                    as_delta=True,
+                )
                 turn.model_state = response.next_turn_state
-                turn.delta_messages = [nudge_message]
                 yield turn.events.create(
                     "hook_blocked",
                     {
@@ -920,10 +847,7 @@ class Agent:
                 )
                 return
 
-        await self._apersist_message(
-            turn.session,
-            Message(role="assistant", content=text_content(content)),
-        )
+        await self.recorder.record_final(turn, content)
         turn.finished = True
         yield turn.events.create(
             "run_completed",
@@ -992,32 +916,6 @@ class Agent:
         if self.hooks is None or not self.hooks.has_hooks_for(event_type):
             return None
         return await self.hooks.adispatch(HookEvent(type=event_type, **kwargs))
-
-    async def _apersist_message(self, session: Session, message: Message) -> None:
-        append = getattr(self.store, "aappend_message", None)
-        if callable(append):
-            await append(session.id, message)
-        else:
-            # 同步 Store 仅作为旧调用方和测试兼容路径。
-            self.store.append_message(session.id, message)
-        session.append(message)
-
-    async def _apersist_tool_result(
-        self,
-        session: Session,
-        *,
-        call_id: str,
-        name: str,
-        result: str | Sequence[ContentBlock],
-    ) -> dict[str, Any]:
-        tool_msg = Message(
-            role="tool",
-            content=coerce_content_blocks(result),
-            tool_call_id=call_id,
-            name=name,
-        )
-        await self._apersist_message(session, tool_msg)
-        return tool_msg.to_model_dict()
 
     def _notify_legacy(self, event: AgentEvent) -> None:
         payload = dict(event.payload)
