@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -87,6 +88,24 @@ class RunContext:
         except (TypeError, ValueError) as exc:
             raise ValueError("RunContext.metadata 必须可 JSON 序列化") from exc
         object.__setattr__(self, "metadata", metadata)
+
+    def child(self, **metadata: Any) -> RunContext:
+        """派生独立运行，避免并发子任务共享可变的嵌套元数据。"""
+        return RunContext(
+            root_run_id=self.root_run_id or self.run_id,
+            parent_run_id=self.run_id,
+            episode_id=self.episode_id,
+            env_idx=self.env_idx,
+            metadata=deepcopy({**self.metadata, **metadata}),
+        )
+
+    def lineage(self) -> dict[str, str | None]:
+        """仅公开关联 ID，业务元数据不进入工具日志。"""
+        return {
+            "run_id": self.run_id,
+            "root_run_id": self.root_run_id or self.run_id,
+            "parent_run_id": self.parent_run_id,
+        }
 
 
 @dataclass(frozen=True)

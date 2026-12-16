@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -12,10 +13,11 @@ from cathy.agent import Agent
 from cathy.context import ContextAssembler
 from cathy.contracts import (
     AttachmentRef, ImageBlock, ModelResponse, ModelToolCall, ModelTurnState,
-    TextBlock, ToolInvocation, ToolResult,
+    RunContext, TextBlock, ToolInvocation, ToolResult,
 )
 from cathy.hooks import HookDecision, HookEvent, HookManager, POST_TOOL_USE, PRE_TOOL_USE
 from cathy.plugins import PluginRegistry, ToolExecutor, ToolView
+from cathy.run_context import bind_run_context, current_run_context
 from cathy.session.store import SessionStore
 from cathy.subagent import Subagent, SubagentResult, SubagentToolPlugin, build_subagent_tool_manifest
 from cathy.subagent.runner import SubagentRunner
@@ -234,6 +236,44 @@ class AgentToolExecutionTest(unittest.TestCase):
         self.assertEqual([event.type for event in _events], [PRE_TOOL_USE])
         self.assertEqual(_events[0].session_id, session.id)
 
+    def test_nested_workers_link_to_parent_run_across_threads(self) -> None:
+        registry = _registry()
+        _register_worker(registry, _Worker(ToolView(registry)))
+        outer = _Worker(ToolView(registry), _ScriptedLLM([
+            _build_response(tool_calls=[_ToolCall("worker", "{}")]),
+            _build_response("outer done"),
+        ]))
+        outer.name = "outer"
+        _register_worker(registry, outer)
+        model = _ScriptedLLM([
+            _build_response(tool_calls=[_ToolCall("outer", "{}")]),
+            _build_response("done"),
+        ])
+        agent, session = self._agent(registry, model, _hooks(matcher="*"))
+        context = RunContext(run_id="root", metadata={"private": "internal-only"})
+
+        async def collect():
+            events = []
+            async for event in agent.astream(session, "test", context=context):
+                self.assertIsNone(current_run_context())
+                events.append(event)
+            return events
+
+        events = asyncio.run(collect())
+        self.assertEqual(events[-1].type, "run_completed")
+        post = {e.matcher_target: e.meta for e in _events if e.type == POST_TOOL_USE}
+        self.assertEqual(post["outer"]["run_id"], "root")
+        self.assertEqual(post["worker"]["run_id"], post["outer"]["subagent_run_id"])
+        self.assertEqual(post["worker"]["parent_run_id"], "root")
+        self.assertEqual(post["echo"]["run_id"], post["worker"]["subagent_run_id"])
+        self.assertEqual(post["echo"]["parent_run_id"], post["worker"]["run_id"])
+        self.assertEqual(post["echo"]["root_run_id"], "root")
+        self.assertEqual(len({meta["run_id"] for meta in post.values()}), 3)
+        completed = next(e.payload for e in events if e.type == "tool_completed")
+        self.assertEqual(completed["metadata"]["subagent_run_id"], post["worker"]["run_id"])
+        self.assertNotIn("internal-only", str(post))
+        self.assertNotIn("internal-only", completed["result"])
+
     def test_search_inherits_hooks_for_raw_search_tool(self) -> None:
         from subagents.search_agent import SearchAgent
 
@@ -258,10 +298,17 @@ class AgentToolExecutionTest(unittest.TestCase):
             ToolView(registry, blocked={"web_search"}), parent_model,
             _hooks("block_tool", matcher="web_search"),
         )
-        agent.run(session, "test")
+        _, trace = agent.run(session, "test")
         self.assertEqual(spy.calls, [])
         self.assertEqual(len(_events), 2)
         self.assertTrue(all(event.session_id == session.id for event in _events))
+        search_result = next(e for e in trace.steps if e["type"] == "tool_result")
+        self.assertEqual(search_result["error_code"], "subagent_failed")
+        self.assertEqual(search_result["metadata"]["subagent_status"], "failed")
+        self.assertEqual(
+            {event.meta["run_id"] for event in _events},
+            {search_result["metadata"]["subagent_run_id"]},
+        )
 
     def test_nested_multimodal_tool_result_keeps_images(self) -> None:
         ref = AttachmentRef("image", "image/png", "a" * 64, 4)
@@ -295,6 +342,28 @@ class AgentToolExecutionTest(unittest.TestCase):
 class ToolExecutorSchedulingTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         _events.clear()
+
+    async def test_shared_plugin_keeps_concurrent_run_contexts_separate(self) -> None:
+        class Reader(_Worker):
+            def run(self, params):
+                context = current_run_context()
+                context.metadata["nested"]["name"] = self.name
+                return SubagentResult(final_answer=context.parent_run_id)
+
+        plugin = SubagentToolPlugin(Reader(None))
+
+        async def invoke(name):
+            parent = RunContext(run_id=name, metadata={"nested": {}})
+            with bind_run_context(parent):
+                result = await plugin.aexecute("worker", {})
+                self.assertIs(current_run_context(), parent)
+                self.assertEqual(parent.metadata["nested"], {})
+                self.assertEqual(json.loads(result.text)["final_answer"], name)
+                return result.metadata["subagent_run_id"]
+
+        first, second = await asyncio.gather(invoke("a"), invoke("b"))
+        self.assertNotEqual(first, second)
+        self.assertIsNone(current_run_context())
 
     async def test_nested_and_parent_calls_share_concurrency_limit(self) -> None:
         spy = _DelayedPlugin()
@@ -414,6 +483,9 @@ class ToolExecutorSchedulingTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(event.session_id == session.id for event in _events))
         record = await agent.task_registry.aget(pending.pending_task_ids[0])
+        self.assertEqual(_events[0].meta["parent_run_id"], pending.run_id)
+        self.assertEqual(_events[0].meta["run_id"], record.result.metadata["subagent_run_id"])
+        self.assertEqual(_events[1].meta["run_id"], pending.run_id)
         self.assertIn("[BLOCKED]", record.result.text)
         self.assertIn("已审计", record.result.text)
 

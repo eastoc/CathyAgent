@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from cathy.contracts import JsonBlock, ToolResult
 from cathy.plugins import PluginError, ToolPlugin
 
 
@@ -20,7 +21,7 @@ class WebSearchPlugin(ToolPlugin):
 
         self._client = TavilyClient(api_key=api_key)
 
-    def execute(self, tool_name: str, params: dict[str, Any]) -> str:
+    def execute(self, tool_name: str, params: dict[str, Any]) -> ToolResult:
         if tool_name != "web_search":
             raise PluginError(f"未知工具: {tool_name}")
 
@@ -34,14 +35,21 @@ class WebSearchPlugin(ToolPlugin):
         except Exception as exc:
             raise PluginError(f"Tavily 调用失败: {exc}") from exc
 
-        items = resp.get("results") or []
-        if not items:
-            return "未找到相关结果。"
+        if not isinstance(resp, dict) or not isinstance(resp.get("results"), list):
+            raise PluginError("Tavily 返回的 results 格式异常")
 
-        lines: list[str] = []
-        for i, item in enumerate(items, 1):
-            title = (item.get("title") or "").strip()
-            url = (item.get("url") or "").strip()
-            content = (item.get("content") or "").strip()[:500]
-            lines.append(f"{i}. {title}\n   链接: {url}\n   摘要: {content}")
-        return "\n\n".join(lines)
+        results = []
+        for item in resp["results"]:
+            url = item.get("url") if isinstance(item, dict) else None
+            if not isinstance(url, str) or not url.strip():
+                raise PluginError("Tavily 搜索结果缺少有效链接")
+            results.append({
+                "title": str(item.get("title") or "").strip(),
+                "url": url.strip(),
+                "summary": str(item.get("content") or "").strip()[:500],
+            })
+        return ToolResult.succeeded(
+            call_id="",  # Registry 写入实际调用 ID
+            tool_name=tool_name,
+            content=(JsonBlock(value={"results": results}, schema_id="web_search.v1"),),
+        )

@@ -10,13 +10,14 @@ import asyncio
 import sys
 import threading
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import Any, Coroutine, Iterator, Sequence
 
-from ..contracts import TextBlock, ToolExecutionPolicy, ToolInvocation, ToolResult
+from ..contracts import RunContext, TextBlock, ToolExecutionPolicy, ToolInvocation, ToolResult
 from ..hooks import HookEvent, HookManager, POST_TOOL_USE, PRE_TOOL_USE
+from ..run_context import bind_run_context, current_run_context
 from .scheduler import ToolScheduler
 
 
@@ -56,6 +57,11 @@ class _ExecutionScope:
 _execution_scope: ContextVar[_ExecutionScope | None] = ContextVar(
     "cathy_tool_execution_scope", default=None,
 )
+
+
+def current_session_id() -> str:
+    scope = _execution_scope.get()
+    return scope.session_id if scope else ""
 
 
 class ToolExecutor:
@@ -170,6 +176,8 @@ class ToolExecutor:
                 "status": result.status,
                 "error_code": result.error_code,
             },
+            meta={"subagent_run_id": result.metadata["subagent_run_id"]}
+            if "subagent_run_id" in result.metadata else {},
         )
         if decision is not None and decision.inject_context:
             injected = f"[hook:PostToolUse] {decision.inject_context}"
@@ -245,11 +253,13 @@ class ToolExecutor:
         invocation: ToolInvocation,
         *,
         session_id: str,
+        context: RunContext | None = None,
     ) -> ToolResult:
         """由 TaskRegistry 执行已通过 prepare 的调用，完成后只派发一次 PostToolUse。"""
-        with self.bind_session(session_id):
-            result = await self.scheduler.execute_background(invocation)
-        return await self.finish(invocation, result, session_id=session_id)
+        with bind_run_context(context) if context else nullcontext():
+            with self.bind_session(session_id):
+                result = await self.scheduler.execute_background(invocation)
+            return await self.finish(invocation, result, session_id=session_id)
 
     def execute(
         self,
@@ -290,4 +300,7 @@ class ToolExecutor:
     async def _dispatch(self, event_type: str, **kwargs: Any):
         if self.hooks is None or not self.hooks.has_hooks_for(event_type):
             return None
+        context = current_run_context()
+        if context is not None:
+            kwargs.setdefault("meta", {}).update(context.lineage())
         return await self.hooks.adispatch(HookEvent(type=event_type, **kwargs))

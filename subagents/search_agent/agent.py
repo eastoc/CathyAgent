@@ -9,7 +9,7 @@ from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
 
-from cathy.contracts import ToolInvocation
+from cathy.contracts import JsonBlock, ToolInvocation, ToolResult
 from cathy.contracts.content import text_model_content
 from cathy.llm_errors import AgentFailure, LLMCallError
 from cathy.model_clients import generate_model_response
@@ -84,9 +84,36 @@ def _clip(text: str, limit: int = 500) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
 
 
-def _parse_web_search_results(raw: str, *, query: str) -> list[dict[str, str]]:
-    if not raw or raw.startswith("[ToolError"):
-        return []
+def _search_candidates(result: ToolResult, *, query: str) -> list[dict[str, str]]:
+    """只读取约定的结果块，忽略 Hook 追加的文本。"""
+    blocks = [block for block in result.content if isinstance(block, JsonBlock)]
+    if not blocks:
+        return _legacy_candidates(result.text, query=query)
+    if len(blocks) != 1 or blocks[0].schema_id != "web_search.v1":
+        raise ValueError("web_search 结果版本或数量不匹配")
+    value = blocks[0].value
+    if not isinstance(value, dict) or not isinstance(value.get("results"), list):
+        raise ValueError("web_search 结果缺少 results 数组")
+
+    candidates = []
+    for item in value["results"]:
+        if not isinstance(item, dict) or not all(
+            isinstance(item.get(key), str) for key in ("title", "url", "summary")
+        ) or not item["url"].strip():
+            raise ValueError("web_search 网页字段不合法")
+        candidates.append({
+            "query": query,
+            "title": item["title"].strip() or "(无标题)",
+            "url": item["url"].strip(),
+            "summary": _clip(item["summary"], 700),
+        })
+    return candidates
+
+
+def _legacy_candidates(raw: str, *, query: str) -> list[dict[str, str]]:
+    """兼容旧文本插件，只有带链接的段落才是网页。"""
+    if raw.startswith("[ToolError"):
+        raise ValueError(raw)
 
     results: list[dict[str, str]] = []
     for block in re.split(r"\n\s*\n", raw.strip()):
@@ -103,7 +130,7 @@ def _parse_web_search_results(raw: str, *, query: str) -> list[dict[str, str]]:
                 summary_parts.append(line.split(":", 1)[1].strip())
             else:
                 summary_parts.append(line)
-        if title or url:
+        if url:
             results.append(
                 {
                     "query": query,
@@ -211,32 +238,46 @@ class SearchAgent(Subagent):
         errors: list[str] = []
         max_results = int(state["max_results_per_query"])
         queries = state.get("queries") or [state["question"]]
-        for query, raw in self._search_queries_concurrently(queries, max_results=max_results):
-            _trace(state, "web_search", {"query": query, "result": raw})
-            if raw.startswith("[ToolError"):
-                errors.append(f"- `{query}`: {raw}")
-                continue
-            candidates.extend(_parse_web_search_results(raw, query=query))
+        for query, result in self._search_queries_concurrently(queries, max_results=max_results):
+            if result.status == "succeeded":
+                try:
+                    candidates.extend(_search_candidates(result, query=query))
+                except ValueError as exc:
+                    result = ToolResult.failed(
+                        call_id=result.call_id, tool_name=result.tool_name,
+                        message=str(exc), error_code="invalid_search_result",
+                    )
+            if result.status != "succeeded":
+                errors.append(f"- `{query}`: {result.error_message or result.text}")
+            _trace(state, "web_search", {
+                "query": query, "call_id": result.call_id, "status": result.status,
+                "error_code": result.error_code, "result": result.text,
+            })
         state["candidates"] = candidates
         state["errors"] = errors
         return state
 
-    def _search_queries_concurrently(self, queries: list[str], *, max_results: int) -> list[tuple[str, str]]:
+    def _search_queries_concurrently(
+        self, queries: list[str], *, max_results: int,
+    ) -> list[tuple[str, ToolResult]]:
         return asyncio.run(self._search_queries_async(queries, max_results=max_results))
 
-    async def _search_queries_async(self, queries: list[str], *, max_results: int) -> list[tuple[str, str]]:
-        async def run_one(index: int, query: str) -> tuple[str, str]:
+    async def _search_queries_async(
+        self, queries: list[str], *, max_results: int,
+    ) -> list[tuple[str, ToolResult]]:
+        async def run_one(index: int, query: str) -> tuple[str, ToolResult]:
+            call = ToolInvocation(
+                call_id=f"search_{index}",
+                name="web_search",
+                arguments={"query": query, "max_results": max_results},
+            )
             try:
-                result = await self.tool_executor.aexecute(
-                    ToolInvocation(
-                        call_id=f"search_{index}",
-                        name="web_search",
-                        arguments={"query": query, "max_results": max_results},
-                    ),
-                )
-                return query, result.text
+                return query, await self.tool_executor.aexecute(call)
             except Exception as exc:
-                return query, f"[ToolError:web_search] {type(exc).__name__}: {exc}"
+                return query, ToolResult.failed(
+                    call_id=call.call_id, tool_name=call.name,
+                    message=f"{type(exc).__name__}: {exc}", error_code="search_error",
+                )
 
         return await asyncio.gather(*(run_one(i, query) for i, query in enumerate(queries)))
 
@@ -256,7 +297,7 @@ class SearchAgent(Subagent):
         if not candidates:
             detail = "\n".join(state.get("errors") or []) or "未找到相关结果。"
             state["final_answer"] = f"[search_agent] 未找到可返回网页。\n{detail}"
-            state["finished"] = False
+            state["finished"] = not state.get("errors")
             return state
         state["final_answer"] = self._format_answer(
             state["question"],

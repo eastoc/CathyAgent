@@ -222,9 +222,15 @@ START → expand_queries → search_queries → select_relevant → format_answe
 ```
 
 - **expand_queries**：根据用户问题扩写 query group。
-- **search_queries**：对扩写后的 query 逐个调用内部 `web_search`。
+- **search_queries** 并发调用内部 `web_search`，按输入顺序合并结果。
 - **select_relevant**：根据标题和摘要筛选与问题相关的网页。
 - **format_answer**：返回被筛选后的网页、命中 query 和摘要。
+
+内置搜索插件返回 [ToolResult](../cathy/contracts/tool.py)，成功时包含一个
+[`web_search.v1` JSON 数据块](../plugins/builtin/web_search/plugin.yaml)。
+`results` 数组中的每条网页包含 `title`、`url`、`summary` 三个字符串字段。
+空数组表示查询成功但没有命中。查询失败、取消或超时时，子 Agent 会记录对应状态，
+并继续处理其他查询。仅返回文本的旧插件仍可使用带链接的列表格式。
 
 ### `planner_executor`
 
@@ -243,7 +249,6 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 - **次数上限**：`max_iterations` 默认为 8，取值必须是 1 到 16 的整数，统计 Executor 执行计划步骤的次数。
   达到上限后由程序直接停止，返回已有结果并标记 `status="incomplete"`、`finished=false`。
   强制收尾不再调用模型，trace 会记录已执行次数和未执行的计划。
-- **隔离保证**：子 agent 不看父 session，最终只把一个 `final_answer` 字符串作为 tool_result 回传。
 
 主 agent 何时该派给 `planner_executor`：任务**复杂、多步、中间产物长**；
 简单单步任务直接 ReAct 完成即可，不要无脑派出。
@@ -251,8 +256,9 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 ### 上下文隔离
 
 - 主 agent 使用 `ContextAssembler + SessionStore`，会持久化 user / assistant / tool call / tool result，并在 token 预算内带入历史。
-- 子 agent 不继承父 session 历史，只接收父 agent 传入的工具参数，例如 `search_agent.question` 或 `planner_executor.goal`。
-- 子 agent 内部状态只在本次调用生命周期内存在，最终通过 `final_answer` 作为 tool result 回到主 agent。
+- 子 Agent 不继承父会话历史。父 Agent 通过 `search_agent.question` 或 `planner_executor.goal` 等参数传递任务，工具返回值包含 `final_answer`、状态和执行记录。
+- 每次委派都通过 [RunContext.child()](../cathy/contracts/agent.py) 生成独立的 `run_id`，并保留 `root_run_id` 和 `parent_run_id`。子 Agent 可调用 [current_run_context()](../cathy/run_context.py) 读取当前上下文，无需修改 `run(params)` 签名。
+- 工具审计日志记录调用方的运行 ID。子 Agent 异步调用还会返回 `metadata.subagent_run_id`，可据此关联子任务内部的工具记录。
 - 因此父 agent 调子 agent 时，必须把背景、约束、期望输出写进参数里。
 
 ## 日志

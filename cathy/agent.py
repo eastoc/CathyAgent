@@ -49,6 +49,7 @@ from .plugins import (
     ToolExecutor,
     ToolScheduler,
 )
+from .run_context import bind_run_context
 from .session.models import Session
 from .session.recorder import MessageRecorder
 from .session.store import AsyncSessionStore, SessionStore
@@ -658,11 +659,12 @@ class Agent:
         # ToolScheduler，由 max_concurrency/concurrency_key 决定实际并发度。
         for index, tc in enumerate(response.tool_calls):
             name = tc.name
-            call = await self.tool_executor.prepare(
-                ToolInvocation(call_id=tc.id, name=name, arguments=tc.arguments),
-                session_id=turn.session.id,
-                async_execution=tc.async_execution,
-            )
+            with bind_run_context(turn.run_context):
+                call = await self.tool_executor.prepare(
+                    ToolInvocation(call_id=tc.id, name=name, arguments=tc.arguments),
+                    session_id=turn.session.id,
+                    async_execution=tc.async_execution,
+                )
             prepared_calls[index] = call
             args = dict(call.invocation.arguments)
             if call.rejection is not None:
@@ -694,10 +696,12 @@ class Agent:
             else:
                 prepared.append(index)
 
-        scheduled_results = await self.tool_executor.schedule_many(
-            [prepared_calls[index].invocation for index in prepared],
-            session_id=turn.session.id,
-        )
+        # 限定在调度期间，避免事件流 yield 时把运行身份带给调用方。
+        with bind_run_context(turn.run_context):
+            scheduled_results = await self.tool_executor.schedule_many(
+                [prepared_calls[index].invocation for index in prepared],
+                session_id=turn.session.id,
+            )
         for index, tool_result in zip(prepared, scheduled_results):
             outcomes[index] = tool_result
 
@@ -735,6 +739,7 @@ class Agent:
                 execute=partial(
                     self.tool_executor.aexecute_background,
                     session_id=turn.session.id,
+                    context=turn.run_context,
                 ),
             )
             turn.pending_task_ids.append(queued.task_id)
@@ -759,9 +764,10 @@ class Agent:
                 await self.recorder.record_tool_result(turn, tc, call.rejection)
                 continue
 
-            tool_result = await self.tool_executor.finish(
-                call.invocation, outcomes[index], session_id=turn.session.id,
-            )
+            with bind_run_context(turn.run_context):
+                tool_result = await self.tool_executor.finish(
+                    call.invocation, outcomes[index], session_id=turn.session.id,
+                )
             result = tool_result.text
             result_content: tuple[ContentBlock, ...] = tuple(tool_result.content)
             latency_ms = int(tool_result.metadata.get("latency_ms", 0))

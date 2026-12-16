@@ -22,6 +22,20 @@ tools:
           maximum: 10
       required: [query]
       additionalProperties: false
+    output_schema:
+      $id: web_search.v1
+      type: object
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            type: object
+            required: [title, url, summary]
+            properties:
+              title: {type: string}
+              url: {type: string, minLength: 1}
+              summary: {type: string}
 
 permissions:
   network: ["api.tavily.com"]

@@ -59,6 +59,9 @@ def audit_log(event: HookEvent) -> HookDecision:
         "result_preview": result[:300],
         "latency_ms": payload.get("latency_ms"),
     }
+    for key in ("run_id", "root_run_id", "parent_run_id", "subagent_run_id"):
+        if key in event.meta:
+            entry[key] = event.meta[key]
 
     path = _resolve_audit_path(event)
     try:

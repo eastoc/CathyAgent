@@ -152,6 +152,8 @@ class ToolScheduler:
             output = await asyncio.to_thread(
                 call, invocation.name, dict(invocation.arguments),
             )
+        if isinstance(output, ToolResult):
+            return output.with_identity(call_id=invocation.call_id, tool_name=invocation.name)
         return ToolResult.succeeded(
             call_id=invocation.call_id,
             tool_name=invocation.name,
