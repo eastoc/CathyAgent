@@ -21,7 +21,6 @@ from .contracts import (
     AttachmentResolver,
     EventSink,
     ModelClient,
-    ModelToolCall,
     ModelResponse,
     RunContext,
     RunRecord,
@@ -41,7 +40,6 @@ from .hooks import (
     USER_PROMPT_SUBMIT,
 )
 from .llm_errors import LLMCallError
-from .model_clients.invoke import astream_model_response
 from .plugins import (
     PluginRegistry,
     PreparedToolCall,
@@ -49,12 +47,12 @@ from .plugins import (
     ToolExecutor,
     ToolScheduler,
 )
+from .react import EventFactory, ReActLoop
 from .run_context import bind_run_context
 from .session.models import Session
 from .session.recorder import MessageRecorder
 from .session.store import AsyncSessionStore, SessionStore
 from .turn import Continuation, TurnContext
-from .turn import EventFactory as _EventFactory
 
 
 @dataclass
@@ -155,6 +153,11 @@ class Agent:
         context: RunContext | None = None,
     ) -> AgentResult:
         """收集 astream() 事件并返回最终结果。"""
+        return await self.collect_result(self.astream(session, request, context=context))
+
+    @staticmethod
+    async def collect_result(stream: AsyncIterator[AgentEvent]) -> AgentResult:
+        """从单段或连续多段事件中收集完整 trace 和最后一段的结果。"""
         trace = AgentTrace()
         terminal: AgentEvent | None = None
         trace_type_map = {
@@ -168,7 +171,7 @@ class Agent:
             "run_pending": "pending",
         }
 
-        async for event in self.astream(session, request, context=context):
+        async for event in stream:
             trace_type = trace_type_map.get(event.type)
             if trace_type is not None:
                 trace.add(trace_type, dict(event.payload))
@@ -263,7 +266,7 @@ class Agent:
             env_idx=supplied_context.env_idx,
             metadata=supplied_context.metadata,
         )
-        factory = _EventFactory(run_id=run_context.run_id, session_id=session.id)
+        factory = EventFactory(run_id=run_context.run_id, session_id=session.id)
         await self._astart_recording(run_context, session.id)
 
         event = factory.create(
@@ -379,7 +382,7 @@ class Agent:
             AgentRequest.from_text(request) if isinstance(request, str) else request
         )
         run_context = context or RunContext()
-        factory = _EventFactory(run_id=run_context.run_id, session_id=session.id)
+        factory = EventFactory(run_id=run_context.run_id, session_id=session.id)
         await self._astart_recording(run_context, session.id)
         lock = self._get_session_lock(session.id)
 
@@ -425,7 +428,7 @@ class Agent:
         session: Session,
         request: AgentRequest | None,
         context: RunContext,
-        factory: _EventFactory,
+        factory: EventFactory,
         *,
         continuation: Continuation | None = None,
     ) -> AsyncIterator[AgentEvent]:
@@ -436,27 +439,54 @@ class Agent:
         if turn.finished:
             return
 
-        for step in range(self.config.max_steps):
-            turn.step = step
-            async for event in self._astream_generate(turn):
+        loop = ReActLoop(
+            llm=self.llm, stage="main_react", max_steps=self.config.max_steps,
+            attachment_resolver=self.attachment_resolver,
+        )
+        try:
+            async for event in loop.astream(
+                turn,
+                events=turn.events,
+                execute_tools=self._astream_execute_tools,
+                finalize=self._astream_finalize,
+                on_response=self._update_pending_response,
+            ):
                 yield event
-            if turn.finished:
-                return
-
-            response = turn.response
-            assert response is not None
-            phase = (
-                self._astream_execute_tools(turn, response)
-                if response.tool_calls
-                else self._astream_finalize(turn, response)
+        except LLMCallError as exc:
+            content = _llm_error_message(exc)
+            await self.recorder.record_final(turn, content)
+            yield turn.events.create(
+                "llm_error",
+                {
+                    "step": turn.step,
+                    "failure": exc.failure.to_dict(),
+                },
             )
-            async for event in phase:
-                yield event
-            if turn.finished:
-                return
+            turn.finished = True
+            yield turn.events.create(
+                "run_failed",
+                {
+                    "content": content,
+                    "reason": "llm_error",
+                },
+            )
+            return
 
-        async for event in self._astream_max_steps(turn):
-            yield event
+        if not turn.finished:
+            async for event in self._astream_max_steps(turn):
+                yield event
+
+    async def _update_pending_response(
+        self, turn: TurnContext, response: ModelResponse,
+    ) -> None:
+        """后台任务续跑要关联最近一次模型响应。"""
+        if response.next_turn_state is not None:
+            latest_response_id = str(response.next_turn_state.value)
+            for task_id in turn.pending_task_ids:
+                await self.task_registry.aupdate_latest_response_id(
+                    task_id,
+                    latest_response_id,
+                )
 
     async def _astream_prepare(
         self,
@@ -539,107 +569,6 @@ class Agent:
                     first_pending.metadata.get("pending_group_id")
                     or first_pending.run_id
                 )
-
-    async def _astream_generate(self, turn: TurnContext) -> AsyncIterator[AgentEvent]:
-        """转发模型流事件，保存完整响应，并更新后台任务的续跑位置。"""
-
-        yield turn.events.create("model_started", {"step": turn.step})
-        try:
-            response = None
-            async for model_event in astream_model_response(
-                self.llm,
-                turn.messages,
-                tools=turn.model_tools,
-                stage="main_react",
-                turn_state=turn.model_state,
-                delta_messages=turn.delta_messages,
-                attachment_resolver=self.attachment_resolver,
-            ):
-                if model_event.type == "text_delta":
-                    yield turn.events.create(
-                        "model_text_delta",
-                        {"step": turn.step, "text": model_event.text},
-                    )
-                elif model_event.type == "reasoning_delta":
-                    yield turn.events.create(
-                        "model_reasoning_delta",
-                        {"step": turn.step, "text": model_event.text},
-                    )
-                elif model_event.type == "tool_call_started":
-                    yield turn.events.create(
-                        "model_tool_call_started",
-                        {"step": turn.step, **dict(model_event.metadata)},
-                    )
-                elif model_event.type == "tool_call_delta":
-                    yield turn.events.create(
-                        "model_tool_call_delta",
-                        {
-                            "step": turn.step,
-                            "delta": model_event.text,
-                            **dict(model_event.metadata),
-                        },
-                    )
-                elif model_event.type == "tool_call_completed":
-                    tool_call = model_event.metadata.get("tool_call")
-                    payload = {
-                        "step": turn.step,
-                        "item_id": model_event.metadata.get("item_id"),
-                        "output_index": model_event.metadata.get("output_index"),
-                    }
-                    if isinstance(tool_call, ModelToolCall):
-                        payload.update(
-                            {
-                                "call_id": tool_call.id,
-                                "name": tool_call.name,
-                                "arguments": dict(tool_call.arguments),
-                                "async_execution": tool_call.async_execution,
-                            }
-                        )
-                    yield turn.events.create("model_tool_call_completed", payload)
-                elif model_event.type in {
-                    "response_completed",
-                    "response_incomplete",
-                }:
-                    response = model_event.response
-            if response is None:
-                raise RuntimeError("模型事件流结束但没有完整 response")
-        except LLMCallError as exc:
-            content = _llm_error_message(exc)
-            await self.recorder.record_final(turn, content)
-            yield turn.events.create(
-                "llm_error",
-                {
-                    "step": turn.step,
-                    "failure": exc.failure.to_dict(),
-                },
-            )
-            turn.finished = True
-            yield turn.events.create(
-                "run_failed",
-                {
-                    "content": content,
-                    "reason": "llm_error",
-                },
-            )
-            return
-
-        yield turn.events.create(
-            "model_completed",
-            {
-                "step": turn.step,
-                "tool_call_count": len(response.tool_calls),
-            },
-        )
-
-        if response.next_turn_state is not None:
-            latest_response_id = str(response.next_turn_state.value)
-            for task_id in turn.pending_task_ids:
-                await self.task_registry.aupdate_latest_response_id(
-                    task_id,
-                    latest_response_id,
-                )
-
-        turn.response = response
 
     async def _astream_execute_tools(
         self,
@@ -789,7 +718,6 @@ class Agent:
             )
             await self.recorder.record_tool_result(turn, tc, tool_result)
 
-        turn.model_state = response.next_turn_state
         if not turn.delta_messages and turn.pending_task_ids:
             content = (response.text or "").strip()
             turn.finished = True
@@ -842,7 +770,6 @@ class Agent:
                     "请基于现有上下文重新作答。",
                     as_delta=True,
                 )
-                turn.model_state = response.next_turn_state
                 yield turn.events.create(
                     "hook_blocked",
                     {

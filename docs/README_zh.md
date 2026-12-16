@@ -209,7 +209,32 @@ PERMISSION:
 - `skills/summarize/SKILL.md` —— 三段式中文摘要
 - `skills/write_blog/SKILL.md` —— 中文技术博客写作
 
+## 在应用中使用 Runtime
+
+用 [open_runtime](../cathy/runtime/bootstrap.py) 装配模型、插件、Hook 和会话存储。退出上下文时会停止后台任务、刷新日志并释放资源。
+
+```python
+import asyncio
+from cathy.runtime import open_runtime
+
+
+async def main():
+    async with open_runtime() as runtime:
+        session = await runtime.open_session()
+        result = await runtime.arun(session, "现在几点？")
+        print(result.content)
+
+
+asyncio.run(main())
+```
+
+- 每个 [AgentRuntime](../cathy/runtime/runtime.py) 绑定一个会话，支持多轮对话。要恢复已有会话，首次调用时传入 `open_session(session_id)`。切换会话时新建 Runtime，避免混用插件工作目录和会话提示词。
+- `runtime.arun()` 返回最终结果，`runtime.astream()` 逐条转发事件。两者都会在 `run_pending` 后自动续跑。需要自行调度后台任务时，使用 [Agent.arun() 和 Agent.aresume_task()](../cathy/agent.py)。
+- [运行模式](../cathy/runtime/profiles.py) 控制工具和提示词装配。已有调用方仍可使用 `build_runtime()` 获取 `(agent, store, hooks)` 并自行释放资源。
+
 ## Subagent 工作机制
+
+主 Agent 和 [SubagentRunner](../cathy/subagent/runner.py) 共用 [ReActLoop](../cathy/react/loop.py)，统一处理模型事件、步数限制和工具调用后的下一次生成。[消息记录器](../cathy/session/recorder.py) 为两者生成一致的模型消息和增量。主 Agent 负责持久化、Stop Hook 和后台任务，子任务只保留本次执行的内存记录。
 
 具体 subagent 放在项目根 `subagents/<name>/agent.py`；`cathy/subagent/` 只保留框架抽象、通用 runner 和 ToolPlugin 适配器。
 
@@ -358,11 +383,13 @@ CathyAgent/
     config.yaml               # LLM_API / TAVILY_API_KEY / AGENT / SESSION
     config.py                 # 配置加载器
   cathy/
-    agent.py                  # ReAct 主循环（session-aware，接 4 类 hook）
+    agent.py                  # 主 Agent 的会话、Hook、工具调度和后台续跑
+    runtime/                  # 运行模式、依赖装配、会话绑定和资源释放
+    react/                    # 主 Agent 和 SubagentRunner 共用的循环与状态
     context.py                # 多级 system prompt 装配 + 预算截断 + PreCompact hook
     llm.py                    # OpenAI 兼容客户端
     logger.py                 # 统一 logger 配置，日志输出到项目根 log/
-    cli.py                    # REPL 入口（构造 HookManager + 触发 SessionStart）
+    cli.py                    # 命令行参数、交互输入和流式输出
     plugins/
       base.py                 # ToolPlugin 接口
       manifest.py             # plugin.yaml 解析
@@ -374,7 +401,7 @@ CathyAgent/
       plugin.py               # SkillsPlugin（read_skill 工具）
     subagent/                 # Subagent 框架层
       base.py                 # Subagent / SubagentResult 抽象
-      runner.py               # SubagentRunner（朴素 ReAct 子循环，executor 复用）
+      runner.py               # SubagentRunner（子任务工具执行和内存记录）
       tool_plugin.py          # 把 Subagent 包装成 ToolPlugin（接 SubagentStop）
     hooks/                    # 【新 Phase 3.5】中间件子系统
       events.py               # HookEvent / HookDecision / 8 事件常量 / merge

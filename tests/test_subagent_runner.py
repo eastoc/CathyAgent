@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -12,11 +14,18 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from cathy.contracts import ModelRequest, ModelResponse, ModelToolCall  # noqa: E402
+from cathy.agent import Agent
+from cathy.context import ContextAssembler
+from cathy.contracts import ModelRequest, ModelResponse, ModelToolCall, ModelTurnState, RunContext
+from cathy.llm_errors import AgentFailure, LLMCallError
+from cathy.plugins.executor import ToolExecutor
 from cathy.plugins.base import ToolPlugin  # noqa: E402
 from cathy.plugins.manifest import Execution, PluginManifest, ToolSpec  # noqa: E402
 from cathy.plugins.registry import PluginRegistry, ToolView  # noqa: E402
+from cathy.run_context import bind_run_context, current_run_context
+from cathy.session import SessionStore
 from cathy.subagent.runner import SubagentRunner  # noqa: E402
+from tests.test_agent_flow import PausedModel, StreamingModel
 
 
 class _StaticEchoPlugin(ToolPlugin):
@@ -165,6 +174,83 @@ class SubagentRunnerTest(unittest.TestCase):
         tool_results = [s for s in result.trace if s["type"] == "tool_result"]
         self.assertEqual(len(tool_results), 1)
         self.assertIn("不在", tool_results[0]["result"])
+
+
+class AsyncSubagentRunnerTest(unittest.IsolatedAsyncioTestCase):
+    def runner(self, model):
+        return SubagentRunner(llm=model, tools=_build_view(), system_prompt="子任务")
+
+    async def test_main_and_child_share_model_continuation(self):
+        responses = [
+            ModelResponse(
+                text="调用工具", reasoning="需要数据",
+                tool_calls=(_make_tool_call("c1", "echo", '{"msg":"ping"}'),),
+                next_turn_state=ModelTurnState("resp"),
+            ),
+            ModelResponse(text="完成"),
+        ]
+        main, child = StreamingModel(responses), StreamingModel(responses)
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        store = self.enterContext(SessionStore(Path(tmp) / "test.db"))
+        agent = Agent(llm=main, tools=_build_view(), assembler=ContextAssembler(), store=store)
+        self.addAsyncCleanup(agent.task_registry.shutdown)
+        session = store.create()
+        await agent.arun(session, "任务")
+        history = list(session.messages)
+        result = await self.runner(child).arun("任务")
+        self.assertEqual(result.final_answer, "完成")
+        self.assertEqual(session.messages, history)
+        a, b = main.requests[1], child.requests[1]
+        self.assertEqual((a.stage, b.stage), ("main_react", "subagent_runner"))
+        self.assertEqual(a.messages[-2:], b.messages[-2:])
+        self.assertEqual(a.delta_messages, b.delta_messages)
+        self.assertEqual(len(b.delta_messages), 1)
+        self.assertEqual(a.turn_state, b.turn_state)
+        self.assertEqual(b.turn_state.value, "resp")
+
+    async def test_cancellation_closes_child_model_stream(self):
+        model = PausedModel()
+        task = asyncio.create_task(self.runner(model).arun("任务"))
+        await asyncio.wait_for(model.waiting.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(model.closed)
+
+    async def test_structured_model_failure_preserved(self):
+        failure = AgentFailure(
+            stage="subagent_runner", error_type="TimeoutError", reason="timeout",
+            retryable=True, message="模拟超时",
+        )
+        result = await self.runner(StreamingModel([LLMCallError(failure)])).arun("任务")
+        self.assertEqual(result.status, "failed")
+        self.assertIs(result.failure, failure)
+        self.assertEqual(result.trace[-1]["failure"], failure.to_dict())
+
+    async def test_sync_model_inherits_child_context(self):
+        class ContextModel(_ScriptedLLM):
+            def generate(self, request):
+                self.context = current_run_context()
+                return super().generate(request)
+
+        model = ContextModel([ModelResponse(text="完成")])
+        child = RunContext().child()
+        with bind_run_context(child):
+            await self.runner(model).arun("任务")
+        self.assertIs(model.context, child)
+
+    async def test_sync_worker_uses_parent_event_loop(self):
+        class LoopAwareModel(StreamingModel):
+            async def astream(self, request):
+                self.loop = asyncio.get_running_loop()
+                async for event in super().astream(request):
+                    yield event
+
+        model = LoopAwareModel([ModelResponse(text="完成")])
+        with ToolExecutor(_build_view()).bind_session("parent"):
+            result = await asyncio.to_thread(self.runner(model).run, "任务")
+        self.assertTrue(result.finished)
+        self.assertIs(model.loop, asyncio.get_running_loop())
 
 
 if __name__ == "__main__":

@@ -80,9 +80,9 @@ class SandboxPluginConfigTest(unittest.TestCase):
 
 
 class RobotHarnessRuntimeProfileTest(unittest.TestCase):
-    @patch("cathy.cli._maybe_register_mcp")
-    @patch("cathy.cli.build_model_client")
-    @patch("cathy.cli.get_llm")
+    @patch("cathy.runtime.bootstrap._maybe_register_mcp")
+    @patch("cathy.runtime.bootstrap.build_model_client")
+    @patch("cathy.runtime.bootstrap.get_llm")
     def test_robot_harness_sends_no_tools_or_agent_catalogs(
         self,
         get_llm: Mock,

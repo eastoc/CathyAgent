@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Generic, TypeVar
 
 from ..contracts import AgentRequest, ModelResponse, ModelToolCall, ToolResult, ToolTaskRecord
 from ..contracts.content import text_content, text_model_content
+from ..react.state import ReActState
 from .models import Message, Session
 from .store import AsyncSessionStore, SessionStore
 
@@ -13,19 +14,16 @@ if TYPE_CHECKING:
     from ..turn import TurnContext
 
 
-class MessageRecorder:
-    """写库成功后更新内存，临时指令只进入当前模型上下文。"""
+_State = TypeVar("_State", bound=ReActState)
 
-    def __init__(self, store: SessionStore | AsyncSessionStore) -> None:
-        self.store = store
 
-    async def record_user(self, turn: TurnContext, request: AgentRequest) -> None:
-        # 用户消息随后由 ContextAssembler 按预算装配，避免再次追加。
-        await self._persist(turn.session, Message(
-            role="user", content=request.content, metadata=dict(request.metadata),
-        ))
+class MemoryRecorder(Generic[_State]):
+    """共享消息编码及增量更新，子任务只写内存。"""
 
-    async def record_assistant(self, turn: TurnContext, response: ModelResponse) -> None:
+    async def _persist(self, turn: _State, message: Message) -> None:
+        """会话记录器在内存更新前完成持久化。"""
+
+    async def record_assistant(self, turn: _State, response: ModelResponse) -> Message:
         message = Message(
             role="assistant",
             content=text_content(response.text or ""),
@@ -38,26 +36,40 @@ class MessageRecorder:
                 "async_execution": call.async_execution,
             } for call in response.tool_calls],
         )
-        await self._persist(turn.session, message)
+        await self._persist(turn, message)
         turn.messages.append(message.to_model_dict())
         # 每个模型响应拥有独立增量集合，保留上一轮请求持有的列表。
         turn.delta_messages = []
+        return message
 
     async def record_tool_result(
-        self, turn: TurnContext, call: ModelToolCall, result: ToolResult,
+        self, turn: _State, call: ModelToolCall, result: ToolResult,
     ) -> None:
         message = Message(
             role="tool", content=result.content, tool_call_id=call.id, name=call.name,
         )
-        await self._persist(turn.session, message)
+        await self._persist(turn, message)
         model_message = message.to_model_dict()
         turn.messages.append(model_message)
         if turn.delta_messages is None:
             turn.delta_messages = []
         turn.delta_messages.append(model_message)
 
+
+class MessageRecorder(MemoryRecorder["TurnContext"]):
+    """写库成功后更新内存，临时指令只进入当前模型上下文。"""
+
+    def __init__(self, store: SessionStore | AsyncSessionStore) -> None:
+        self.store = store
+
+    async def record_user(self, turn: TurnContext, request: AgentRequest) -> None:
+        # 用户消息随后由 ContextAssembler 按预算装配，避免再次追加。
+        await self._persist(turn, Message(
+            role="user", content=request.content, metadata=dict(request.metadata),
+        ))
+
     async def record_final(self, turn: TurnContext, content: str) -> None:
-        await self._persist(turn.session, Message(
+        await self._persist(turn, Message(
             role="assistant", content=text_content(content),
         ))
 
@@ -82,7 +94,8 @@ class MessageRecorder:
             session.append(message)
         return message.to_model_dict()
 
-    async def _persist(self, session: Session, message: Message) -> None:
+    async def _persist(self, turn: TurnContext, message: Message) -> None:
+        session = turn.session
         append = getattr(self.store, "aappend_message", None)
         if callable(append):
             await append(session.id, message)

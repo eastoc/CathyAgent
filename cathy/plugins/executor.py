@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import Any, Coroutine, Iterator, Sequence
+from typing import Any, Coroutine, Iterator, Sequence, TypeVar
 
 from ..contracts import RunContext, TextBlock, ToolExecutionPolicy, ToolInvocation, ToolResult
 from ..hooks import HookEvent, HookManager, POST_TOOL_USE, PRE_TOOL_USE
@@ -31,16 +31,19 @@ class PreparedToolCall:
     block_reason: str | None = None
 
 
+_T = TypeVar("_T")
+
+
 @dataclass
 class _ExecutionScope:
     executor: ToolExecutor
     session_id: str
     loop: asyncio.AbstractEventLoop
-    pending: set[Future[ToolResult]] = field(default_factory=set)
+    pending: set[Future[Any]] = field(default_factory=set)
     lock: Any = field(default_factory=threading.Lock)
     closed: bool = False
 
-    def submit(self, coroutine: Coroutine[Any, Any, ToolResult]) -> Future[ToolResult]:
+    def submit(self, coroutine: Coroutine[Any, Any, _T]) -> Future[_T]:
         with self.lock:
             if self.closed or not self.loop.is_running():
                 coroutine.close()
@@ -49,7 +52,7 @@ class _ExecutionScope:
             self.pending.add(future)
         return future
 
-    def forget(self, future: Future[ToolResult]) -> None:
+    def forget(self, future: Future[Any]) -> None:
         with self.lock:
             self.pending.discard(future)
 
@@ -62,6 +65,26 @@ _execution_scope: ContextVar[_ExecutionScope | None] = ContextVar(
 def current_session_id() -> str:
     scope = _execution_scope.get()
     return scope.session_id if scope else ""
+
+
+def run_in_tool_scope(coroutine: Coroutine[Any, Any, _T]) -> _T:
+    """从同步工作线程回到父事件循环，共用模型连接、工具并发限制及取消范围。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        coroutine.close()
+        raise RuntimeError("当前线程已有事件循环，请使用 await 调用异步入口")
+
+    scope = _execution_scope.get()
+    if scope is None:
+        return asyncio.run(coroutine)
+    future = scope.submit(coroutine)
+    try:
+        return future.result()
+    finally:
+        scope.forget(future)
 
 
 class ToolExecutor:
@@ -268,26 +291,7 @@ class ToolExecutor:
         async_execution: bool = False,
     ) -> ToolResult:
         """同步子循环继承父策略，并把执行送回父循环以共享并发限制。"""
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            pass
-        else:
-            raise RuntimeError("当前线程已有事件循环，请使用 await executor.aexecute(...)")
-
-        scope = _execution_scope.get()
-        if scope is None:
-            return asyncio.run(self.aexecute(invocation, async_execution=async_execution))
-        executor = self._inherit(scope)
-        future = scope.submit(executor._aexecute(
-            invocation,
-            session_id=scope.session_id,
-            async_execution=async_execution,
-        ))
-        try:
-            return future.result()
-        finally:
-            scope.forget(future)
+        return run_in_tool_scope(self.aexecute(invocation, async_execution=async_execution))
 
     def _inherit(self, scope: _ExecutionScope) -> ToolExecutor:
         return ToolExecutor(

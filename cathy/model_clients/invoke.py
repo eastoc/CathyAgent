@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import functools
 from typing import Any, AsyncIterator, Sequence
 
 from ..contracts import (
@@ -98,8 +97,8 @@ async def agenerate_model_response(
     if callable(agenerate):
         return await agenerate(request)
 
-    loop = asyncio.get_running_loop()
-    call = functools.partial(
+    # 同步模型也需要继承子任务的 RunContext。
+    return await asyncio.to_thread(
         generate_model_response,
         llm,
         messages,
@@ -110,7 +109,6 @@ async def agenerate_model_response(
         delta_messages=delta_messages,
         attachment_resolver=attachment_resolver,
     )
-    return await loop.run_in_executor(None, call)
 
 
 async def astream_model_response(
