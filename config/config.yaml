@@ -95,9 +95,9 @@ HOOKS:
 
 SANDBOX:
   enabled: true
-  # macOS 使用系统自带的 /usr/bin/sandbox-exec；local_restricted 无系统级隔离
-  backend: seatbelt                 # seatbelt | local_restricted
-  workspace_root: /Users/east_wu/EastProject/CAD
+  # auto: Linux 使用 bubblewrap，macOS 使用 seatbelt；不可用时拒绝执行
+  backend: auto                     # auto | bubblewrap（别名 bwrap）| seatbelt | local_restricted
+  workspace_root: workspaces        # 相对项目根目录；也可以配置绝对路径
   default_timeout_sec: 10
   max_timeout_sec: 30
   max_output_bytes: 65536

@@ -25,6 +25,10 @@ conda activate agent   # or your own Python 3.10+ environment
 pip install -r requirements.txt
 ```
 
+On Linux, install `bubblewrap` for sandboxed shell execution (`sudo apt install bubblewrap` on Ubuntu/Debian).
+The default `auto` backend selects Bubblewrap on Linux and Seatbelt on macOS.
+See [sandbox configuration and boundaries](docs/sandbox.md) (Chinese).
+
 ### 2. Configure secrets
 
 `config/.env` can hold local API keys:

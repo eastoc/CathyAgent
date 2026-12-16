@@ -43,8 +43,8 @@ class ShellExecPlugin(ToolPlugin):
         self._allowed_domains: list[str] = []
 
     def initialize(self, config: dict[str, Any]) -> None:
-        # backend 是可插拔关键：seatbelt / local_restricted。
-        backend = str(config.get("backend") or "local_restricted")
+        # auto 在 Linux 使用 Bubblewrap，macOS 使用 Seatbelt。
+        backend = str(config.get("backend") or "auto")
         workspace_root = str(config.get("workspace_root") or ".")
         self._workspace_parent = Path(workspace_root).expanduser().resolve()
         self._workspace_parent.mkdir(parents=True, exist_ok=True)
@@ -104,7 +104,10 @@ class ShellExecPlugin(ToolPlugin):
             allow_network=self._allow_network,
             allowed_domains=self._allowed_domains,
             deny_read=["~/.ssh", "~/.aws", "~/.gnupg"],
-            deny_write=["~/.ssh", "~/.aws", "~/.gnupg", ".env"],
+            deny_write=["~/.ssh", "~/.aws", "~/.gnupg"] + (
+                [str(self._workspace_root / ".env")]
+                if (self._workspace_root / ".env").exists() else []
+            ),
         )
 
         try:

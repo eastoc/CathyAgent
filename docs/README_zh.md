@@ -25,6 +25,10 @@ conda activate agent   # 或你自己的 Python 3.10+ 环境
 pip install -r requirements.txt
 ```
 
+Linux 执行 Shell 工具还需要安装 `bubblewrap`（Ubuntu/Debian：`sudo apt install bubblewrap`）。
+默认按平台自动选择沙箱：Linux 使用 Bubblewrap，macOS 使用 Seatbelt。
+配置与隔离边界见 [Shell 执行沙箱](sandbox.md)。
+
 ### 2. 配置密钥
 
 `config/.env` 已包含示例 key。如需替换：

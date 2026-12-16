@@ -82,7 +82,7 @@ def _build_plugin_configs(cfg: dict) -> dict[str, dict]:
         },
         "current_datetime": {},
         "shell_exec": {
-            "backend": str(sandbox_cfg.get("backend") or "local_restricted"),
+            "backend": str(sandbox_cfg.get("backend") or "auto"),
             "workspace_root": str(workspace_root),
             "default_timeout_sec": float(sandbox_cfg.get("default_timeout_sec", 10)),
             "max_timeout_sec": float(sandbox_cfg.get("max_timeout_sec", 30)),

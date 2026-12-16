@@ -56,6 +56,29 @@ class MainEntryTest(unittest.TestCase):
         self.assertEqual(calls["count"], 1)
 
 
+class SandboxPluginConfigTest(unittest.TestCase):
+    def test_default_sandbox_uses_auto_and_project_workspace(self) -> None:
+        from cathy.cli import _build_plugin_configs
+
+        configs = _build_plugin_configs({})
+        self.assertEqual(configs["shell_exec"]["backend"], "auto")
+        self.assertEqual(configs["shell_exec"]["workspace_root"], str(PROJECT_ROOT / "workspaces"))
+        self.assertEqual(configs["file_ops"]["workspace_root"], configs["shell_exec"]["workspace_root"])
+
+    def test_explicit_sandbox_configuration_is_forwarded(self) -> None:
+        from cathy.cli import _build_plugin_configs
+
+        configs = _build_plugin_configs({"SANDBOX": {
+            "backend": "bubblewrap", "workspace_root": "/tmp/cathy-workspace",
+            "network": {"allow": True, "allowed_domains": ["example.com"]},
+        }})
+        shell = configs["shell_exec"]
+        self.assertEqual(shell["backend"], "bubblewrap")
+        self.assertEqual(shell["workspace_root"], "/tmp/cathy-workspace")
+        self.assertTrue(shell["allow_network"])
+        self.assertEqual(shell["allowed_domains"], ["example.com"])
+
+
 class RobotHarnessRuntimeProfileTest(unittest.TestCase):
     @patch("cathy.cli._maybe_register_mcp")
     @patch("cathy.cli.build_model_client")

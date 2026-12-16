@@ -3,16 +3,17 @@
 如果你第一次接触 sandbox，可以把这里理解成“统一插座”：
 
 - 上层（shell_exec / file_ops）只会调用 `SandboxExecutor.run(...)`
-- 底层具体怎么隔离（Seatbelt、nsjail、local 限制）由后端实现决定
+- 底层具体怎么隔离（Seatbelt、Bubblewrap、local 限制）由后端实现决定
 
 这样做的好处：
 1) 先在 mac 上用 Seatbelt 跑通；
-2) 以后换 Linux nsjail 时不改上层业务代码；
+2) Linux 使用 Bubblewrap，不改上层业务代码；
 3) 测试环境也可以用 local_restricted 兜底。
 """
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass, field
@@ -33,7 +34,7 @@ class SandboxPolicy:
     """隔离策略（文件系统 + 网络）。
 
     注意这里是“策略描述”，不直接执行隔离。
-    真正执行由具体后端（seatbelt/local/nsjail）负责。
+    真正执行由具体后端（seatbelt/bubblewrap/local）负责。
     """
 
     workspace_root: Path
@@ -113,7 +114,7 @@ def resolve_in_workspace(root: Path, cwd: str | Path | None = None) -> Path:
 
 def run_subprocess(
     *,
-    command: str,
+    command: str | list[str],
     cwd: Path,
     env: dict[str, str],
     limits: SandboxLimits,
@@ -122,13 +123,14 @@ def run_subprocess(
     """执行命令的公共实现（统一超时/输出截断/返回格式）。
 
     说明：
-    - 这里故意保留 `shell=True`，因为我们要支持自然 shell 命令；
+    - 字符串使用 shell；参数列表直接启动隔离器，由隔离器内的 shell 解释命令；
     - 风险由上层 `_validate_command` + workspace 校验 + sandbox 后端共同兜底。
     """
+    command_text = command if isinstance(command, str) else shlex.join(command)
     try:
         proc = subprocess.run(  # noqa: S602
             command,
-            shell=True,
+            shell=isinstance(command, str),
             cwd=str(cwd),
             env=env,
             capture_output=True,
@@ -137,15 +139,19 @@ def run_subprocess(
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        out = (exc.stdout or "")[: limits.max_output_bytes]
-        err = (exc.stderr or "")[: limits.max_output_bytes]
+        out = exc.stdout or ""
+        err = exc.stderr or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", errors="replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", errors="replace")
         return SandboxResult(
-            stdout=out,
-            stderr=err,
+            stdout=out[: limits.max_output_bytes],
+            stderr=err[: limits.max_output_bytes],
             exit_code=124,
             timed_out=True,
             backend=backend_name,
-            command=command,
+            command=command_text,
         )
 
     return SandboxResult(
@@ -154,6 +160,6 @@ def run_subprocess(
         exit_code=int(proc.returncode),
         timed_out=False,
         backend=backend_name,
-        command=command,
+        command=command_text,
     )
 

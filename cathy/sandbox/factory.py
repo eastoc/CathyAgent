@@ -6,14 +6,26 @@
 
 from __future__ import annotations
 
+import platform
+
 from .base import SandboxError, SandboxExecutor
+from .bubblewrap import BubblewrapExecutor
 from .local_restricted import LocalRestrictedExecutor
 from .seatbelt import SeatbeltExecutor
 
 
 def create_executor(backend: str) -> SandboxExecutor:
     # 统一把配置值标准化，避免大小写/空字符串导致分支歧义。
-    key = (backend or "").strip().lower() or "local_restricted"
+    key = (backend or "").strip().lower() or "auto"
+    if key == "auto":
+        system = platform.system()
+        if system == "Linux":
+            return BubblewrapExecutor()
+        if system == "Darwin":
+            return SeatbeltExecutor()
+        raise SandboxError(f"当前平台不支持自动选择 sandbox: {system}")
+    if key in {"bubblewrap", "bwrap"}:
+        return BubblewrapExecutor()
     if key == "local_restricted":
         return LocalRestrictedExecutor()
     if key == "seatbelt":

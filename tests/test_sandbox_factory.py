@@ -7,6 +7,7 @@ import shlex
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -14,6 +15,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from cathy.sandbox import SandboxError, SandboxLimits, SandboxPolicy, create_executor  # noqa: E402
 from cathy.sandbox.local_restricted import LocalRestrictedExecutor  # noqa: E402
+from cathy.sandbox.bubblewrap import BubblewrapExecutor  # noqa: E402
 from cathy.sandbox.seatbelt import SeatbeltExecutor  # noqa: E402
 
 
@@ -25,6 +27,19 @@ class SandboxFactoryTest(unittest.TestCase):
     def test_seatbelt(self) -> None:
         ex = create_executor("seatbelt")
         self.assertIsInstance(ex, SeatbeltExecutor)
+
+    def test_bubblewrap_and_alias(self) -> None:
+        for backend in ("bubblewrap", "bwrap", " BUBBLEWRAP "):
+            self.assertIsInstance(create_executor(backend), BubblewrapExecutor)
+
+    def test_auto_selects_platform_without_local_fallback(self) -> None:
+        for system, expected in (("Linux", BubblewrapExecutor), ("Darwin", SeatbeltExecutor)):
+            with patch("cathy.sandbox.factory.platform.system", return_value=system):
+                self.assertIsInstance(create_executor("auto"), expected)
+                self.assertIsInstance(create_executor(""), expected)
+        with patch("cathy.sandbox.factory.platform.system", return_value="Windows"):
+            with self.assertRaisesRegex(SandboxError, "不支持自动选择"):
+                create_executor("auto")
 
     def test_unknown_backend(self) -> None:
         with self.assertRaises(SandboxError):

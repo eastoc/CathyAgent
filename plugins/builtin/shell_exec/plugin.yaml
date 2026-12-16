@@ -1,6 +1,6 @@
 name: shell_exec
 version: 0.1.0
-description: 通过可插拔 sandbox 执行 shell 指令（默认本地受限或 seatbelt）。
+description: 通过可插拔 sandbox 执行 shell 指令（Linux 使用 Bubblewrap，macOS 使用 Seatbelt）。
 
 tools:
   - name: shell_exec

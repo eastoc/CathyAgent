@@ -4,7 +4,7 @@
 - 开发/测试环境保证“可运行”
 - 通过 workspace 越界校验 + timeout/输出限制做最小防护
 
-它不是强隔离，生产高安全场景请优先用 seatbelt/nsjail。
+它不是强隔离，需要系统级隔离时请使用 seatbelt/bubblewrap。
 """
 
 from __future__ import annotations
