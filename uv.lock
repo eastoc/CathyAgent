@@ -623,6 +623,7 @@ dependencies = [
     { name = "mcp-server-time" },
     { name = "mujoco" },
     { name = "openai" },
+    { name = "pydantic" },
     { name = "pyyaml" },
     { name = "tavily-python" },
 ]
@@ -655,6 +656,7 @@ requires-dist = [
     { name = "onnxruntime", marker = "extra == 'simulation'", specifier = ">=1.20.0,<2.0.0" },
     { name = "openai", specifier = ">=2.0.0" },
     { name = "pillow", marker = "extra == 'simulation'", specifier = ">=10.0.0" },
+    { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "pyzmq", marker = "extra == 'simulation'", specifier = ">=25.0.0" },
     { name = "requests", marker = "extra == 'simulation'", specifier = ">=2.31.0" },

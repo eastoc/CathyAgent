@@ -371,6 +371,7 @@ pycparser==3.12 ; python_full_version >= '3.11' and implementation_name != 'PyPy
     # via cffi
 pydantic==2.14.4
     # via
+    #   cathyagent
     #   fastmcp-slim
     #   langchain-core
     #   langgraph

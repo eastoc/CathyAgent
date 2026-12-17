@@ -59,13 +59,15 @@ class OpenAIResponsesClient:
         if max_output_tokens is not None and int(max_output_tokens) <= 0:
             raise ValueError("max_output_tokens 必须是正整数或 None")
 
-        self._client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
         self._async_client: AsyncOpenAI | None = None
-        self._async_client_options = {
+        self._client_options = {
             "api_key": api_key,
             "base_url": base_url,
             "timeout": timeout,
+            # 重试由本类统一处理，避免 SDK 的额外重试叠加。
+            "max_retries": 0,
         }
+        self._client = OpenAI(**self._client_options)
         self.model = model
         self.reasoning_effort = effort
         self.max_output_tokens = (
@@ -333,7 +335,7 @@ class OpenAIResponsesClient:
         stage: str,
     ) -> Any:
         if self._async_client is None:
-            self._async_client = AsyncOpenAI(**self._async_client_options)
+            self._async_client = AsyncOpenAI(**self._client_options)
         attempts_allowed = self.max_retries + 1
         last_failure = None
         for attempt in range(1, attempts_allowed + 1):

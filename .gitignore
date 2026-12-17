@@ -14,6 +14,7 @@ tests/**
 !tests/test_message_recorder.py
 !tests/test_bubblewrap.py
 !tests/test_subagent_timeouts.py
+!tests/test_layered_config.py
 !simulation/mujoco/vla/tests/
 !simulation/mujoco/vla/tests/*.py
 /data/**
@@ -239,3 +240,6 @@ __marimo__/
 
 # Local third-party runtimes and downloaded model weights
 third_party/GR00T-WholeBodyControl/
+
+# Local CathyAgent overrides
+/config/config.local.yaml

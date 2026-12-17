@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
-import os
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
-from config.config import get_llm, get_llm_provider, load_config
-
+from ..config import AppConfig, get_llm, get_llm_provider, load_config
+from ..config.routes import model_routes, select_hooks, tavily_key
+from ..config.schema import AgentSettings, MCP, PlannerSettings, Sandbox, SessionSettings, Timeouts
 from ..agent import Agent, AgentConfig
 from ..artifacts import LocalArtifactStore
 from ..context import ContextAssembler
@@ -41,52 +40,32 @@ from .runtime import AgentRuntime
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
-MVP_HOOK_EVENTS = {"UserPromptSubmit", "PreToolUse", "PostToolUse"}
 logger = get_logger(__name__)
 EventCallback = Callable[[str, dict], None]
 
 
-def _build_plugin_configs(cfg: dict) -> dict[str, dict]:
-    tavily_key = cfg.get("TAVILY_API_KEY") or os.environ.get("TAVILY_API_KEY", "")
-    has_tavily = bool(tavily_key) and "${" not in str(tavily_key)
-    sandbox_cfg = cfg.get("SANDBOX") or {}
-    workspace_root = Path(sandbox_cfg.get("workspace_root") or "workspaces")
-    if not workspace_root.is_absolute():
-        workspace_root = _PROJECT_ROOT / workspace_root
+def _build_plugin_configs(cfg: dict, sandbox: Sandbox | None = None) -> dict[str, dict]:
+    key = tavily_key(cfg)
+    sandbox = sandbox or Sandbox.model_validate(cfg.get("SANDBOX") or {})
+    workspace_root = str(_PROJECT_ROOT / sandbox.workspace_root)
     return {
-        "web_search": {"api_key": tavily_key} if has_tavily else {},
-        "file_ops": {
-            "workspace_root": str(workspace_root),
-        },
+        "web_search": {"api_key": key} if key else {},
+        "file_ops": {"workspace_root": workspace_root},
         "current_datetime": {},
         "shell_exec": {
-            "backend": str(sandbox_cfg.get("backend") or "auto"),
-            "workspace_root": str(workspace_root),
-            "default_timeout_sec": float(sandbox_cfg.get("default_timeout_sec", 10)),
-            "max_timeout_sec": float(sandbox_cfg.get("max_timeout_sec", 30)),
-            "max_output_bytes": int(sandbox_cfg.get("max_output_bytes", 65536)),
-            "allow_network": bool((sandbox_cfg.get("network") or {}).get("allow", False)),
-            "allowed_domains": list((sandbox_cfg.get("network") or {}).get("allowed_domains") or []),
+            "backend": sandbox.backend,
+            "workspace_root": workspace_root,
+            "default_timeout_sec": sandbox.default_timeout_sec,
+            "max_timeout_sec": sandbox.max_timeout_sec,
+            "max_output_bytes": sandbox.max_output_bytes,
+            "allow_network": sandbox.network.allow,
+            "allowed_domains": sandbox.network.allowed_domains,
         },
     }
 
 
 def resolve_db_path(cfg: dict) -> Path:
-    session_cfg = cfg.get("SESSION") or {}
-    raw = session_cfg.get("db_path") or "data/sessions.db"
-    p = Path(raw)
-    if not p.is_absolute():
-        p = _PROJECT_ROOT / p
-    return p
-
-
-def _resolve_artifacts_path(cfg: dict) -> Path:
-    session_cfg = cfg.get("SESSION") or {}
-    raw = session_cfg.get("artifacts_path") or "data/artifacts"
-    path = Path(raw)
-    if not path.is_absolute():
-        path = _PROJECT_ROOT / path
-    return path
+    return _PROJECT_ROOT / SessionSettings.model_validate(cfg.get("SESSION") or {}).db_path
 
 
 def _hook_log(entry: dict) -> None:
@@ -117,9 +96,10 @@ def _resolve_mcp_client_roots(
 def _maybe_register_mcp(cfg: dict[str, Any], registry: PluginRegistry) -> None:
     """按 cfg.MCP 启动 McpHub 并注册 mcp 插件；任意失败都不应阻断主流程。"""
     mcp_cfg = cfg.get("MCP") or {}
-    if not bool(mcp_cfg.get("enabled", False)):
+    settings = MCP.from_mapping(mcp_cfg)
+    if not settings.enabled:
         return
-    servers = mcp_cfg.get("mcp_servers") or {}
+    servers = settings.servers
     if not servers:
         logger.warning("[mcp] enabled=true 但未配置 mcp_servers，跳过")
         return
@@ -129,8 +109,8 @@ def _maybe_register_mcp(cfg: dict[str, Any], registry: PluginRegistry) -> None:
 
     hub = McpHub(
         {"mcpServers": dict(servers)},
-        connect_timeout=float(mcp_cfg.get("connect_timeout_sec", 60)),
-        default_call_timeout=float(mcp_cfg.get("call_timeout_sec", 120)),
+        connect_timeout=settings.connect_timeout_sec,
+        default_call_timeout=settings.call_timeout_sec,
         roots=_resolve_mcp_client_roots(mcp_cfg, servers),
         server_names=list(servers.keys()),
     )
@@ -138,7 +118,9 @@ def _maybe_register_mcp(cfg: dict[str, Any], registry: PluginRegistry) -> None:
         rollback.callback(hub.shutdown)
         try:
             hub.start()
-            manifest = build_mcp_manifest(hub, project_root=_PROJECT_ROOT)
+            manifest = build_mcp_manifest(
+                hub, project_root=_PROJECT_ROOT, timeout_seconds=settings.call_timeout_sec,
+            )
             registry.register_internal_plugin(
                 manifest, McpToolPlugin(hub), skip_initialize=True,
             )
@@ -150,24 +132,8 @@ def _maybe_register_mcp(cfg: dict[str, Any], registry: PluginRegistry) -> None:
     logger.info("[mcp] connected servers=%s tools=%s", list(servers.keys()), tool_names)
 
 
-def _select_hooks_config(cfg: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """按 HOOKS_PROFILE 选择生效 hooks。
-
-    - mvp（默认）：只启用 UserPromptSubmit / PreToolUse / PostToolUse
-    - full：启用 HOOKS 中全部事件
-    """
-    hooks_cfg = dict(cfg.get("HOOKS") or {})
-    profile = str(cfg.get("HOOKS_PROFILE") or "mvp").strip().lower()
-    if profile == "full":
-        return hooks_cfg, "full"
-    if profile not in {"", "mvp"}:
-        logger.warning("[hooks] 未知 HOOKS_PROFILE=%r，回退为 mvp", profile)
-    slim = {k: v for k, v in hooks_cfg.items() if k in MVP_HOOK_EVENTS}
-    return slim, "mvp"
-
-
 def _build_hooks(cfg: dict) -> HookManager:
-    active_hooks_cfg, hooks_profile = _select_hooks_config(cfg)
+    active_hooks_cfg, hooks_profile = select_hooks(cfg)
     hooks = HookManager.from_config(
         active_hooks_cfg,
         project_root=_PROJECT_ROOT,
@@ -187,35 +153,29 @@ def _subagent_timeouts(cfg: dict) -> tuple[float, dict[str, float]]:
     if not isinstance(overrides, dict):
         raise ValueError("SUBAGENT.timeouts 必须是映射")
 
-    def seconds(value: Any, field: str) -> float:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"{field} 必须是有限正数（秒）") from None
-        if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
-            raise ValueError(f"{field} 必须是有限正数（秒）")
-        return parsed
-
-    default = seconds(section.get("default_timeout_sec", 30), "SUBAGENT.default_timeout_sec")
-    return default, {
-        name: seconds(value, f"SUBAGENT.timeouts.{name}")
-        for name, value in overrides.items()
-    }
+    try:
+        result = Timeouts.model_validate(section)
+    except ValueError as exc:
+        raise ValueError(f"SUBAGENT.{exc}") from None
+    return result.default_timeout_sec, result.effective_timeouts()
 
 
 def _register_subagents(
     registry: PluginRegistry, llm: ModelClient, hooks: HookManager, *, cfg: dict,
+    clients: dict[str, ModelClient] | None = None,
 ) -> None:
     # 不使用子 Agent 的运行模式无需安装 LangGraph。
     from subagents.planner_executor import PlannerExecutorSubagent
     from subagents.search_agent import SearchAgent
 
     default_timeout, timeouts = _subagent_timeouts(cfg)
+    agents = cfg.get("SUBAGENT", {}).get("agents", {"search_agent": {}, "planner_executor": {}})
+    clients = clients or {}
 
     # ---- SearchAgent：封装 web_search，父 agent 不直接暴露裸 web_search。 ----
-    if registry.get_tool_descriptor("web_search") is not None:
+    if "search_agent" in agents and registry.get_tool_descriptor("web_search") is not None:
         search_agent = SearchAgent(
-            llm=llm,
+            llm=clients.get("search", llm),
             tools=ToolView(registry, allowed={"web_search"}),
         )
         registry.register_internal_plugin(
@@ -225,16 +185,23 @@ def _register_subagents(
             SubagentToolPlugin(search_agent, hooks=hooks),
         )
         logger.info("[subagents] exposed: search_agent")
-    else:
+    elif "search_agent" in agents:
         logger.warning("[subagents] web_search 未加载，跳过 search_agent")
 
     # ---- Subagent：planner_executor（LangGraph） ----
     # 子 agent 内部能用：除 planner_executor 自身和裸 web_search 以外的所有工具。
+    if "planner_executor" not in agents:
+        return
+    options = PlannerSettings.model_validate(agents["planner_executor"])
     subagent_tool_view = ToolView(
-        registry,
+        registry, allowed=options.allowed_tools,
         blocked={"planner_executor", "web_search"},
     )
-    planner_executor = PlannerExecutorSubagent(llm=llm, tools=subagent_tool_view)
+    planner_executor = PlannerExecutorSubagent(
+        llm=clients.get("planner", llm), executor_llm=clients.get("executor", llm),
+        tools=subagent_tool_view, executor_step_max=options.max_steps_per_iteration,
+        default_max_iterations=options.max_iterations,
+    )
     registry.register_internal_plugin(
         build_subagent_tool_manifest(
             planner_executor, timeout_seconds=timeouts.get(planner_executor.name, default_timeout),
@@ -246,7 +213,7 @@ def _register_subagents(
 
 def _configure_tools(
     registry: PluginRegistry, profile: RuntimeProfile,
-    cfg: dict, llm: ModelClient, hooks: HookManager,
+    cfg: dict, llm: ModelClient, hooks: HookManager, clients: dict[str, ModelClient],
 ) -> tuple[ToolView, str]:
     skills = []
     if profile.enable_skills:
@@ -255,20 +222,20 @@ def _configure_tools(
     if profile.enable_mcp:
         _maybe_register_mcp(cfg, registry)
     if profile.enable_subagents:
-        _register_subagents(registry, llm, hooks, cfg=cfg)
+        _register_subagents(registry, llm, hooks, cfg=cfg, clients=clients)
 
     exposed = ToolView(registry, allowed=profile.allowed_tools, blocked={"web_search"})
     return exposed, build_skill_catalog(skills)
 
 
-def _build_model(cfg: dict) -> ModelClient:
-    llm_conf = get_llm(cfg)
+def _build_model(cfg: dict, name: str | None = None) -> ModelClient:
+    llm_conf = get_llm(cfg, name=name)
     provider = llm_conf.get("name") or get_llm_provider(cfg)
 
     if "${" in str(llm_conf.get("api_key", "")):
         raise ValueError(
             f"LLM 供应商 {provider!r} 的 API Key 未注入。"
-            f"请在 config/.env 中配置对应环境变量（见 config.yaml → LLM.{provider}.api_key）后重试。"
+            f"请在 config/.env 中配置对应环境变量（见 config/llm/{provider}.yaml）后重试。"
         )
 
     return build_model_client(llm_conf)
@@ -282,33 +249,45 @@ def _assemble(
 ) -> tuple[Agent, SessionStore | AsyncSessionStore, HookManager]:
     """获得资源后立即注册清理动作，成功装配后由入口移交所有权。"""
     profile = resolve_profile(cfg)
-    agent_cfg = cfg.get("AGENT") or {}
-    session_cfg = cfg.get("SESSION") or {}
+    agent_cfg = AgentSettings.model_validate(cfg.get("AGENT") or {})
+    session_cfg = SessionSettings.model_validate(cfg.get("SESSION") or {})
     dirs = [_PROJECT_ROOT / "plugins" / name for name in ("builtin", "community")]
 
-    llm = _build_model(cfg)
-    close = getattr(llm, "close", None)
-    if callable(close):
-        rollback.callback(close)
-    aclose = getattr(llm, "aclose", None)
-    if isinstance(rollback, AsyncExitStack) and callable(aclose):
-        rollback.push_async_callback(aclose)
+    sandbox = Sandbox.model_validate(cfg.get("SANDBOX") or {})
     registry = PluginRegistry(
         plugins_dirs=dirs if profile.enable_plugins else [],
-        plugin_configs=_build_plugin_configs(cfg),
+        plugin_configs=_build_plugin_configs(cfg, sandbox),
+        tool_timeouts={"shell_exec": sandbox.max_timeout_sec},
     )
     rollback.callback(registry.shutdown)
-    loaded = registry.discover_and_load()
+    loaded = registry.discover_and_load(allowed=cfg.get("PLUGINS"), blocked=sandbox.blocked_plugins)
     logger.info("[runtime] profile=%s plugins=%s", profile.name, loaded)
+
+    # 同一供应商仅构建一次。资源在后续装配失败时也必须释放。
+    by_name: dict[str | None, ModelClient] = {}
+    clients = {}
+    search_available = registry.get_tool_descriptor("web_search") is not None
+    for role, name in model_routes(cfg, search_available=search_available).items():
+        if name not in by_name:
+            client = _build_model(cfg, name)
+            by_name[name] = client
+            close = getattr(client, "close", None)
+            if callable(close):
+                rollback.callback(close)
+            aclose = getattr(client, "aclose", None)
+            if isinstance(rollback, AsyncExitStack) and callable(aclose):
+                rollback.push_async_callback(aclose)
+        clients[role] = by_name[name]
+    llm = clients["main"]
     hooks = _build_hooks(cfg)
-    tools, skill_catalog = _configure_tools(registry, profile, cfg, llm, hooks)
+    tools, skill_catalog = _configure_tools(registry, profile, cfg, llm, hooks, clients)
     assembler = ContextAssembler(
         project_root=Path.cwd() if profile.load_project_rules else None,
         system_override=profile.system_prompt,
         tool_catalog=build_tool_catalog(tools.list_tools()),
         skill_catalog=skill_catalog,
-        extra=str(agent_cfg.get("extra_system") or "").strip(),
-        token_budget=int(session_cfg.get("token_budget", 8000)),
+        extra=agent_cfg.extra_system.strip(),
+        token_budget=session_cfg.token_budget,
         hooks=hooks,
     )
     if store is None:
@@ -319,24 +298,31 @@ def _assemble(
         tools=tools,
         assembler=assembler,
         store=store,
-        config=AgentConfig(max_steps=int(agent_cfg.get("max_steps", 12))),
+        config=AgentConfig(max_steps=agent_cfg.max_steps),
         on_event=on_event,
         hooks=hooks,
         permission_cfg=dict(cfg.get("PERMISSION") or {}),
-        attachment_resolver=LocalArtifactStore(_resolve_artifacts_path(cfg)),
+        attachment_resolver=LocalArtifactStore(_PROJECT_ROOT / session_cfg.artifacts_path),
         event_sink=RunJournal(store),
     )
+    agent.additional_models = tuple(c for c in by_name.values() if c is not llm)
     return agent, store, hooks
 
 
+def _runtime_dict(cfg: AppConfig | dict | None) -> dict:
+    if cfg is None:
+        return load_config()
+    return cfg.as_legacy() if isinstance(cfg, AppConfig) else cfg
+
+
 def build_runtime(
-    cfg: dict | None = None,
+    cfg: AppConfig | dict | None = None,
     *,
     store: SessionStore | AsyncSessionStore | None = None,
     on_event: EventCallback | None = None,
 ) -> tuple[Agent, SessionStore | AsyncSessionStore, HookManager]:
     """兼容旧的三元组接口，调用方拥有返回的资源。"""
-    cfg = cfg if cfg is not None else load_config()
+    cfg = _runtime_dict(cfg)
     with ExitStack() as rollback:
         result = _assemble(cfg, store, on_event, rollback)
         rollback.pop_all()
@@ -344,10 +330,10 @@ def build_runtime(
 
 
 async def build_async_runtime(
-    cfg: dict | None = None, *, on_event: EventCallback | None = None,
+    cfg: AppConfig | dict | None = None, *, on_event: EventCallback | None = None,
 ) -> tuple[Agent, AsyncSessionStore, HookManager]:
     """异步三元组兼容入口。新调用方使用 open_runtime。"""
-    cfg = cfg if cfg is not None else load_config()
+    cfg = _runtime_dict(cfg)
     async with AsyncExitStack() as rollback:
         store = await AsyncSessionStore.open(resolve_db_path(cfg))
         rollback.push_async_callback(store.aclose)
@@ -358,7 +344,7 @@ async def build_async_runtime(
 
 @asynccontextmanager
 async def open_runtime(
-    cfg: dict | None = None, *, on_event: EventCallback | None = None,
+    cfg: AppConfig | dict | None = None, *, on_event: EventCallback | None = None,
 ) -> AsyncIterator[AgentRuntime]:
     """创建独立运行环境，并在正常退出、异常或取消时释放资源。"""
     runtime = AgentRuntime(*await build_async_runtime(cfg, on_event=on_event))

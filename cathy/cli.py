@@ -6,8 +6,10 @@ import argparse
 import asyncio
 from typing import Any
 
-from config.config import load_config
+import yaml
 
+from .config import load_config
+from .config.inspection import inspect_config
 from .logger import configure_logging, get_logger
 from .runtime import AgentRuntime, build_async_runtime, build_runtime, open_runtime
 from .runtime.bootstrap import _build_plugin_configs, resolve_db_path
@@ -16,7 +18,7 @@ from .session import AsyncSessionStore, Session
 from .telemetry import RawRunExporter
 
 # 保留旧版 CLI 模块的构建入口，便于已有脚本逐步迁移。
-__all__ = ["amain", "main", "build_runtime", "build_async_runtime"]
+__all__ = ["amain", "main", "build_runtime", "build_async_runtime", "_build_plugin_configs", "_aclose_runtime"]
 
 logger = get_logger(__name__)
 
@@ -39,7 +41,11 @@ def _on_event(event: str, payload: dict) -> None:
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="cathy", description="CathyAgent CLI")
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument("--config", default=argparse.SUPPRESS, help="配置入口文件")
+    options.add_argument("--profile", default=argparse.SUPPRESS, help="覆盖运行场景")
+    options.add_argument("--model", default=argparse.SUPPRESS, help="覆盖默认供应商名称")
+    p = argparse.ArgumentParser(prog="cathy", description="CathyAgent CLI", parents=[options])
     p.add_argument("--session", default=None, help="指定会话 ID 续聊；不传则新建")
     p.add_argument("--list-sessions", action="store_true", help="列出最近的会话并退出")
     p.add_argument(
@@ -47,6 +53,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="PATH",
         help="把 RunJournal 无损导出为 cathy.raw-run.v1 JSONL",
     )
+    actions = p.add_subparsers(dest="command")
+    config = actions.add_parser("config", parents=[options], help="离线检查配置")
+    config.add_argument("action", choices=["validate", "show"])
     return p.parse_args(argv)
 
 
@@ -86,10 +95,25 @@ async def _print_agent_stream(runtime: AgentRuntime, session: Session, user_inpu
 
 
 async def amain(argv: list[str] | None = None) -> None:
-    configure_logging()
     args = _parse_args(argv)
+    cfg = load_config(getattr(args, "config", None), profile=getattr(args, "profile", None),
+                      model=getattr(args, "model", None))
+    if args.command == "config":
+        report = inspect_config(cfg)
+        if args.action == "show":
+            print(yaml.safe_dump(report, allow_unicode=True, sort_keys=False), end="")
+        else:
+            print(f"配置校验通过（{report['profile']}）")
+            permission = report["permission"]
+            if (permission["trust_policy"] or permission["mcp_rules"]) and not report["permission_gate_configured"]:
+                print("提示：当前 YAML 未在 PreToolUse 中挂载内置 permission_gate，请确认权限由其他 Hook 执行。")
+            for name, provider in report["model"]["providers"].items():
+                if provider["api_key"] == "未设置":
+                    print(f"提示：模型 {name} 的 API Key 未设置，启动时需要提供。")
+        return
+    configure_logging(log_level=cfg.get("LOGGING", {}).get("level", "INFO"))
     if args.export_runs or args.list_sessions:
-        async with AsyncSessionStore(resolve_db_path(load_config())) as store:
+        async with AsyncSessionStore(resolve_db_path(cfg)) as store:
             if args.export_runs:
                 count = await RawRunExporter(store).aexport_jsonl(args.export_runs)
                 print(f"已导出 {count} 条 root run 到 {args.export_runs}")
@@ -97,7 +121,7 @@ async def amain(argv: list[str] | None = None) -> None:
                 _print_session_rows(await store.alist_sessions())
         return
 
-    async with open_runtime(on_event=_on_event) as runtime:
+    async with open_runtime(cfg, on_event=_on_event) as runtime:
         agent = runtime.agent
         session = await runtime.open_session(args.session)
         print(BANNER)

@@ -67,7 +67,7 @@ class Z1PickPlaceEvaluator:
         destination[2] = 0.88
         rotation = np.asarray(controller.config.default_down_rotation).reshape(3, 3)
         for target in (above, grasp, destination):
-            controller.solve_ik(target, rotation)
+            controller.solve_ik(target, rotation, cancel=cancel)
         snapshot_id = 0
         controller.move_ee(
             frame=backend.config.robot.world_frame,

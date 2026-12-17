@@ -36,4 +36,12 @@ def resolve_profile(cfg: dict) -> RuntimeProfile:
     name = str(cfg.get("RUNTIME_PROFILE") or "general").strip().lower()
     if name not in _PROFILES:
         raise ValueError(f"未知 RUNTIME_PROFILE={name!r}，可选值为 {', '.join(_PROFILES)}")
-    return _PROFILES[name]
+    if name == "robot_harness":
+        return _PROFILES[name]
+    return RuntimeProfile(
+        name=cfg.get("PROFILE_NAME", name),
+        enable_plugins=cfg.get("PLUGINS") != [],
+        enable_skills=cfg.get("SKILLS", True),
+        enable_subagents=bool(cfg.get("SUBAGENT", {}).get("agents", True)),
+        load_project_rules=cfg.get("LOAD_PROJECT_RULES", True),
+    )

@@ -100,7 +100,8 @@ class MujocoRuntime:
             command = self._queue.get()
             if command is None:
                 break
-            if command.future.cancelled():
+            # 原子地领取命令，避免取消和写回结果竞争导致工作线程退出。
+            if not command.future.set_running_or_notify_cancel():
                 continue
             try:
                 result = self._dispatch(
@@ -109,11 +110,9 @@ class MujocoRuntime:
                     cancel=command.cancel,
                 )
             except BaseException as exc:
-                if not command.future.cancelled():
-                    command.future.set_exception(exc)
+                command.future.set_exception(exc)
             else:
-                if not command.future.cancelled():
-                    command.future.set_result(result)
+                command.future.set_result(result)
         self._backend.set_sync_callback(None)
         self._backend.set_state_lock(None)
         self._observation.close()
@@ -303,7 +302,8 @@ class MujocoRuntime:
                 wrapped,
                 timeout=self.config.runtime.command_timeout_seconds,
             )
-        except (asyncio.CancelledError, TimeoutError):
+        except (asyncio.CancelledError, asyncio.TimeoutError):
+            command.future.cancel()
             command.cancel.set()
             raise
 
@@ -321,6 +321,7 @@ class MujocoRuntime:
                 timeout=self.config.runtime.command_timeout_seconds
             )
         except concurrent.futures.TimeoutError:
+            command.future.cancel()
             command.cancel.set()
             raise TimeoutError(f"MuJoCo operation={operation} 超时") from None
 

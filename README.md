@@ -52,7 +52,9 @@ OPENAI_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
 ```
 
-CathyAgent uses only the Responses API. Set `LLM.provider` in [config/config.yaml](config/config.yaml) to `astra_relay` (default, third-party relay), `astra`, or `openai`. Each [provider file](config/llm/) sets the endpoint and model. Use `type: openai_responses` or omit `type`. Set the output limit with `max_output_tokens`.
+CathyAgent uses only the Responses API. Set `model.default` in [config/config.yaml](config/config.yaml) to `astra_relay` (default, third-party relay), `astra`, or `openai`. Each [provider file](config/llm/) sets the endpoint and model. Use `type: openai_responses` or omit `type`. Set the output limit with `max_output_tokens`.
+
+Run `python -m cathy config validate` for an offline check or `python -m cathy config show` for a redacted summary. Use `--profile robot_harness` to select the tool-free runtime. See the [configuration and migration guide](docs/CONFIGURATION.md) for local overrides, model routing and legacy YAML support.
 
 The base system prompt is assembled in `cathy/context.py`, and project-level rules can be placed in `AGENTS.md` or `CATHY.md`.
 
@@ -133,7 +135,7 @@ uv run --locked --extra simulation python -m simulation.mujoco --agent --no-view
 | Hooks middleware with Python and command runners | Done |
 | MCP client integration through FastMCP | Done |
 | MCP roots negotiation and `mcp__<server>__<tool>` naming | Done |
-| MCP permission rules through `PERMISSION.mcp_rules` | Done |
+| MCP permission rules through `permission.mcp_rules` | Done |
 | Agent-driven MuJoCo manipulation runtime | Done |
 | Unitree Z1 three-cube physical pick-and-place environment | Done |
 | Multimodal RGB observations with content-addressed artifacts | Done |
@@ -196,14 +198,13 @@ Concrete subagents live under project-root `subagents/<name>/agent.py`. The fram
 
 ### `search_agent`
 
-Set whole-call subagent timeouts (seconds) in `config/config.yaml`, then restart:
+Set whole-call timeouts in [agent files](config/agents/) or override them in `config/config.local.yaml`, then restart.
 
 ```yaml
-SUBAGENT:
-  default_timeout_sec: 120
-  timeouts:
-    search_agent: 120
-    planner_executor: 300
+default_timeout_sec: 120
+subagents:
+  search_agent: {timeout_sec: 120}
+  planner_executor: {timeout_sec: 300}
 ```
 
 Per-agent values override the default. Missing `SUBAGENT` settings retain the
@@ -257,12 +258,12 @@ Example skills:
 
 ## MCP and Permissions
 
-MCP servers are configured in `config/config.yaml` under `MCP.mcp_servers`. Local stdio and remote servers are supported.
+The [general profile](config/profiles/general.yaml) selects [MCP servers](config/mcp/). A profile can also define a local stdio or remote server inline.
 
 ```yaml
-MCP:
+mcp:
   enabled: true
-  mcp_servers:
+  servers:
     fs:
       command: npx
       args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
@@ -271,7 +272,7 @@ MCP:
 MCP tools are exposed as `mcp__<server>__<tool>`, which makes hook matching and permission rules easier to write.
 
 ```yaml
-PERMISSION:
+permission:
   trust_policy:
     builtin: allow
     verified: audit
@@ -284,7 +285,7 @@ PERMISSION:
 
 ## Hooks
 
-Hooks provide middleware-style interception around agent events. The default `HOOKS_PROFILE: mvp` enables:
+Hooks provide middleware-style interception around agent events. The default `hooks_profile: mvp` enables:
 
 - `UserPromptSubmit`
 - `PreToolUse`
@@ -324,9 +325,15 @@ CathyAgent/
   config/
     .env                      # Local secrets, gitignored
     config.yaml               # Runtime config
-    config.py                 # Config loader
+    config.py                 # Legacy import path
+    profiles/                 # Runtime scenarios
+    agents/                   # Agent settings
+    mcp/                      # MCP servers
+    hooks/                    # Event handlers
+    policies/                 # Sandbox and permissions
     llm/                      # Provider-specific LLM configs
   cathy/
+    config/                   # Typed settings and YAML loading
     agent.py                  # Session-aware ReAct loop
     context.py                # System prompt assembly and history budget
     model_clients/            # OpenAI Responses API client

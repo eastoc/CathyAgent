@@ -18,7 +18,7 @@ from jsonschema.exceptions import ValidationError
 from ..contracts import ModelTool, ToolExecutionPolicy, ToolResult
 from ..logger import get_logger
 from .base import PluginError, ToolPlugin
-from .manifest import LoadedPlugin, PluginManifest, ToolSpec, parse_manifest
+from .manifest import LoadedPlugin, PluginManifest, parse_manifest
 
 logger = get_logger(__name__)
 
@@ -66,13 +66,18 @@ class PluginRegistry:
         self,
         plugins_dirs: Iterable[Path],
         plugin_configs: dict[str, dict[str, Any]] | None = None,
+        *,
+        tool_timeouts: dict[str, float] | None = None,
     ) -> None:
         self._plugins_dirs = [Path(p) for p in plugins_dirs]
         self._plugin_configs = plugin_configs or {}
+        self._tool_timeouts = tool_timeouts or {}
         self._loaded: dict[str, LoadedPlugin] = {}
         self._tool_index: dict[str, str] = {}  # tool_name -> plugin_name
 
-    def discover_and_load(self) -> list[str]:
+    def discover_and_load(
+        self, *, allowed: list[str] | None = None, blocked: frozenset[str] = frozenset(),
+    ) -> list[str]:
         """扫描 plugins_dirs 下的子目录，逐个加载并初始化。返回加载成功的插件名列表。"""
         loaded_names: list[str] = []
         for root in self._plugins_dirs:
@@ -85,15 +90,16 @@ class PluginRegistry:
                 if not manifest_path.exists():
                     continue
                 try:
-                    self._load_plugin_dir(manifest_path)
+                    manifest = parse_manifest(manifest_path)
+                    if manifest.name in blocked or (allowed is not None and manifest.name not in allowed):
+                        continue
+                    self._load_plugin(manifest)
                     loaded_names.append(child.name)
                 except PluginError as exc:
                     logger.warning("[plugin][skip] %s: %s", child.name, exc)
         return loaded_names
 
-    def _load_plugin_dir(self, manifest_path: Path) -> None:
-        manifest = parse_manifest(manifest_path)
-
+    def _load_plugin(self, manifest: PluginManifest) -> None:
         if manifest.name in self._loaded:
             raise PluginError(f"插件名重复: {manifest.name}")
         for tool in manifest.tools:
@@ -243,7 +249,7 @@ class PluginRegistry:
         )
         return ToolExecutionPolicy(
             mode=spec.execution_mode,  # type: ignore[arg-type]
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=self._tool_timeouts.get(tool_name, timeout_seconds),
             cancellable=spec.cancellable,
             side_effect=spec.side_effect,  # type: ignore[arg-type]
             concurrency_key=spec.concurrency_key,

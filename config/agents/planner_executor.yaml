@@ -1,0 +1,4 @@
+timeout_sec: 300
+max_iterations: 8
+max_steps_per_iteration: 4
+# 可通过 allowed_tools 进一步限制工具。

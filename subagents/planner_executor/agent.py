@@ -189,7 +189,7 @@ class PlannerExecutorSubagent(Subagent):
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 16,
-                "description": "executor 节点最大执行次数（兜底防死循环），默认 8。",
+                "description": "executor 节点最大执行次数，省略时使用当前场景的配置。",
             },
         },
     }
@@ -199,10 +199,12 @@ class PlannerExecutorSubagent(Subagent):
         *,
         llm: Any,
         tools: Any,  # ToolView / PluginRegistry（鸭子兼容）
+        executor_llm: Any | None = None,
         executor_step_max: int = 4,
         default_max_iterations: int = 8,
     ) -> None:
         self._llm = llm
+        self._executor_llm = llm if executor_llm is None else executor_llm
         self._tools = tools
         self._executor_step_max = max(1, int(executor_step_max))
         self._default_max_iterations = _validate_max_iterations(default_max_iterations)
@@ -241,7 +243,7 @@ class PlannerExecutorSubagent(Subagent):
             current_step=step,
         )
         runner = SubagentRunner(
-            llm=self._llm,
+            llm=self._executor_llm,
             tools=self._tools,
             system_prompt=system,
             max_steps=self._executor_step_max,

@@ -1,0 +1,26 @@
+# trust_policy: allow | audit | ask | deny
+trust_policy:
+  builtin: allow
+  verified: audit
+  untrusted: ask
+# 在脚本/服务等无 TTY 环境，ask 无法交互时的降级策略
+non_interactive_fallback: deny
+
+# mcp_rules：仅对 `mcp__*` 工具生效，按 deny → ask → allow 的优先级匹配，
+# 命中后直接覆盖 trust_policy 的判定（语义对齐 Claude Code `permissions` /
+# Cursor `mcpAllowlist`）。每条 pattern 走 fnmatch glob：
+#   * 任意字符串、? 任意单字符、[abc] 字符类。
+mcp_rules:
+  deny:
+    - "mcp__fs__delete_*"
+    - "mcp__fs__move_*"
+  ask:
+    - "mcp__fs__write_*"
+    - "mcp__fs__edit_*"
+  allow:
+    - "mcp__fs__read_*"
+    - "mcp__fs__list_*"
+    - "mcp__fs__search_*"
+    - "mcp__fs__directory_tree"
+    - "mcp__memory__*"
+    - "mcp__time__*"

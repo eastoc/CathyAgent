@@ -1,142 +1,23 @@
-# LLM：provider + 通用推理参数；各供应商连接信息见 config/llm/<name>.yaml
-LLM:
-  provider: astra_relay # astra=OpenAI 官方；astra_relay=第三方中转
-  reasoning_effort: low
-  max_output_tokens: 8192
-  timeout_sec: 120
-  max_retries: 3
-  retry_backoff_initial_sec: 1
-  retry_backoff_max_sec: 20
-  roles:
-    - policy
+version: 1
+profile: general
 
-# general：启用插件工具、Skills、MCP 和 Subagents。
-# robot_harness 是纯 VLM 策略运行时，会跳过 MCP 注册。
-RUNTIME_PROFILE: general
+model:
+  default: astra_relay
+  defaults:
+    timeout_sec: 120
+    max_retries: 3
+  roles: {}  # 可按需指定 planner、executor、search 或 policy
 
-# 子 Agent 整次调用的总超时（包括内部模型请求、工具调用和等待），单位：秒。
-# 单独设置优先于 default_timeout_sec；修改后重启进程生效。
-SUBAGENT:
-  default_timeout_sec: 120
-  timeouts:
-    search_agent: 120
-    planner_executor: 300
-
-TAVILY_API_KEY: ${TAVILY_API_KEY}
-
-AGENT:
-  max_steps: 50
-  # robot_harness 使用 cathy/context.py 的 ROBOT_HARNESS_SYSTEM_PROMPT，
-  # 不注入项目 AGENTS.md/CATHY.md；general 档位仍使用 DEFAULT_SYSTEM_PROMPT。
-  # 这里可追加 robot policy 专用约束：
-  extra_system: ""
-
-SESSION:
+session:
   db_path: data/sessions.db
-  token_budget: 300000      # 历史消息硬截断的 token 预算（字符数/4 估算）
+  token_budget: 300000
 
-# MCP（Model Context Protocol）外部工具生态：
-# - 形态对齐 Claude Code 的 mcpServers：本地 stdio 用 command/args/env；
-#   远端用 url/headers，传输由 fastmcp 根据入参自动推断。
-# - enabled=false 时整段忽略；fastmcp 未安装时自动跳过并打日志。
-# - 工具名按 `mcp__<server>__<tool>` 注册到 PluginRegistry（与 Claude Code 同款）；
-#   单 server / in-memory 测试场景退化为 `mcp__<tool>`。
-# - Time MCP：官方实现为 Python 包 `mcp-server-time`（npm 上 **没有**
-#   `@modelcontextprotocol/server-time`，用 npx 会 404）；见下方 `time` 段。
-MCP:
-  enabled: true
-  connect_timeout_sec: 120     # AutoDL 冷启动时，连接 + tools/list 可能较慢
-  call_timeout_sec: 300        # VLA 推理与动作执行允许更长时间
-  # 可选：FastMCP Client 暴露给 MCP 服务的 roots（filesystem 会回调 list_roots）。
-  # 省略时自动从各 server 的 `@modelcontextprotocol/server-filesystem` 命令行路径推断。
-  # roots:
-  #   - /tmp
-  #   - file:///Users/me/project
-  mcp_servers:
-    robot_vla:
-      # AutoDL 自定义服务映射；FastMCP Streamable HTTP 默认端点为 /mcp。
-      url: "https://u548917-0xtl-dfab8bd0.westb.seetacloud.com:8443/mcp"
-  # 示例：
-  # mcp_servers:
-  #   fs:
-  #     command: npx
-  #     args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
-  #     env: {}
-  #   remote:
-  #     url: "https://mcp.example.com/mcp"
-  #     headers:
-  #       Authorization: "Bearer ${SOME_TOKEN}"
-
-# hooks 配置档位：
-# - mvp  (默认): 仅启用 UserPromptSubmit / PreToolUse / PostToolUse
-# - full        : 启用 HOOKS 中全部事件
-HOOKS_PROFILE: mvp
-
-# Phase 3.5 中间件：8 类事件 + Python/Command 双后端。
-# 形态与 Claude Code .claude/settings.json 的 hooks 段一致；
-# 项目根若同时存在 .claude/settings.json，会自动 merge 在末尾。
-#
-# 默认开启的 3 件套都是演示性 hook，按需注释/删除；自定义 hook 推荐放到
-#   plugins/community/<name>/hooks.py  + 在此引用 'cathy.hooks.builtin' 同款形态。
-HOOKS:
-  PreToolUse:
-    - hooks:                       # 全工具权限闸门（按 trust_level + PERMISSION.mcp_rules）
-        - type: python
-          target: "cathy.hooks.builtin:permission_gate"
-    # matcher 支持 glob，例如 "mcp__fs__write_*"、"mcp__*__delete_*"。
-    - matcher: "write_file|mcp__fs__write_*|mcp__*__write_*"
-      hooks:
-        - type: python
-          target: "cathy.hooks.builtin:block_dangerous_paths"
-    - matcher: "shell_exec|mcp__*__shell|mcp__*__exec_*"
-      hooks:
-        - type: python
-          target: "cathy.hooks.builtin:block_dangerous_shell_commands"
-  PostToolUse:
-    - hooks:                       # matcher 缺省 = 所有工具
-        - type: python
-          target: "cathy.hooks.builtin:audit_log"
-  UserPromptSubmit:
-    - hooks:
-        - type: python
-          target: "cathy.hooks.builtin:strip_secrets"
-
-SANDBOX:
-  enabled: true
-  # auto: Linux 使用 bubblewrap，macOS 使用 seatbelt；不可用时拒绝执行
-  backend: auto                     # auto | bubblewrap（别名 bwrap）| seatbelt | local_restricted
-  workspace_root: workspaces        # 相对项目根目录；也可以配置绝对路径
-  default_timeout_sec: 10
-  max_timeout_sec: 30
-  max_output_bytes: 65536
-  network:
-    allow: false
-    allowed_domains: []
-
-PERMISSION:
-  # trust_policy: allow | audit | ask | deny
-  trust_policy:
-    builtin: allow
-    verified: audit
-    untrusted: ask
-  # 在脚本/服务等无 TTY 环境，ask 无法交互时的降级策略
-  non_interactive_fallback: deny
-
-  # mcp_rules：仅对 `mcp__*` 工具生效，按 deny → ask → allow 的优先级匹配，
-  # 命中后直接覆盖 trust_policy 的判定（语义对齐 Claude Code `permissions` /
-  # Cursor `mcpAllowlist`）。每条 pattern 走 fnmatch glob：
-  #   * 任意字符串、? 任意单字符、[abc] 字符类。
-  mcp_rules:
-    deny:
-      - "mcp__fs__delete_*"
-      - "mcp__fs__move_*"
-    ask:
-      - "mcp__fs__write_*"
-      - "mcp__fs__edit_*"
-    allow:
-      - "mcp__fs__read_*"
-      - "mcp__fs__list_*"
-      - "mcp__fs__search_*"
-      - "mcp__fs__directory_tree"
-      - "mcp__memory__*"
-      - "mcp__time__*"
+agent: main
+default_timeout_sec: 120
+hooks: default
+hooks_profile: mvp
+sandbox: sandbox
+permission: permissions
+tavily_api_key: ${TAVILY_API_KEY}
+logging:
+  level: INFO

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
@@ -108,7 +109,9 @@ class ContextAssemblerTest(unittest.TestCase):
         asm = ContextAssembler(system_override=ROBOT_HARNESS_SYSTEM_PROMPT)
         self.assertIn("具身机器人的高层视觉操作策略", asm.system_prompt)
         self.assertIn("只能输出一个合法 JSON 对象", asm.system_prompt)
-        self.assertIn("action_chunk` 保留给原生 VLA 路径", asm.system_prompt)
+        self.assertEqual(asm.system_prompt, ROBOT_HARNESS_SYSTEM_PROMPT.strip())
+        decisions = set(re.findall(r'"type"\s*:\s*"([^"]+)"', asm.system_prompt))
+        self.assertEqual(decisions, {"skill_command", "end_effector_target", "stop"})
         self.assertNotIn("Skills 使用约定", asm.system_prompt)
         self.assertNotIn("使用工具完成任务", asm.system_prompt)
 

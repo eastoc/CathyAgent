@@ -1,8 +1,10 @@
 # Shell 执行沙箱
 
-`SANDBOX.backend: auto` 在 Linux 上选择 Bubblewrap，在 macOS 上选择 Seatbelt。
+[沙盒策略](../config/policies/sandbox.yaml)中的 `backend: auto` 在 Linux 上选择 Bubblewrap，在 macOS 上选择 Seatbelt。
 也可以显式配置 `bubblewrap`（或别名 `bwrap`）、`seatbelt`、`local_restricted`。
 `local_restricted` 没有系统级隔离，仅供显式选择的开发测试使用；自动选择不会降级到它。
+
+设置 `sandbox.enabled: false` 会在加载前禁用内置 `shell_exec` 插件。文件插件仍使用配置中的工作区。启用时，`max_timeout_sec` 同时用于命令执行和外层工具调度。
 
 ## Linux 安装与配置
 
@@ -21,7 +23,8 @@ sudo dnf install bubblewrap
 不需要以 root 运行 CathyAgent，也不会自动修改宿主安全策略。
 
 ```yaml
-SANDBOX:
+# config/config.local.yaml
+sandbox:
   enabled: true
   backend: auto
   workspace_root: workspaces

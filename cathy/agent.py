@@ -88,6 +88,7 @@ class Agent:
         event_sink: EventSink | None = None,
     ) -> None:
         self.llm = llm
+        self.additional_models: tuple[ModelClient, ...] = ()
         self.tools = tools
         self.assembler = assembler
         self.store = store

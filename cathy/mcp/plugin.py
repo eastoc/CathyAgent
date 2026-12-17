@@ -57,6 +57,7 @@ def build_mcp_manifest(
     project_root: Path,
     plugin_name: str = "mcp",
     version: str = "0.1.0",
+    timeout_seconds: float | None = None,
 ) -> PluginManifest:
     """基于 hub 当前的工具列表构造 manifest。
 
@@ -74,6 +75,7 @@ def build_mcp_manifest(
                 name=info.outer_name,
                 description=info.description,
                 input_schema=info.input_schema,
+                timeout_seconds=timeout_seconds,
             )
         )
     if not tools:

@@ -1,0 +1,10 @@
+# 保留内置和社区插件的自动发现。也可改成插件名列表。
+plugins: null
+skills: true
+load_project_rules: true
+subagents: [search_agent, planner_executor]
+mcp:
+  enabled: true
+  connect_timeout_sec: 120
+  call_timeout_sec: 300
+  servers: [robot_vla]

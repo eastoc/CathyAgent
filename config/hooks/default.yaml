@@ -1,0 +1,21 @@
+PreToolUse:
+  - hooks:                       # 全工具权限闸门（按 trust_level + PERMISSION.mcp_rules）
+      - type: python
+        target: "cathy.hooks.builtin:permission_gate"
+  # matcher 支持 glob，例如 "mcp__fs__write_*"、"mcp__*__delete_*"。
+  - matcher: "write_file|mcp__fs__write_*|mcp__*__write_*"
+    hooks:
+      - type: python
+        target: "cathy.hooks.builtin:block_dangerous_paths"
+  - matcher: "shell_exec|mcp__*__shell|mcp__*__exec_*"
+    hooks:
+      - type: python
+        target: "cathy.hooks.builtin:block_dangerous_shell_commands"
+PostToolUse:
+  - hooks:                       # matcher 缺省 = 所有工具
+      - type: python
+        target: "cathy.hooks.builtin:audit_log"
+UserPromptSubmit:
+  - hooks:
+      - type: python
+        target: "cathy.hooks.builtin:strip_secrets"

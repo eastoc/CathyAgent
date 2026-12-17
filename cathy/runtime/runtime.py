@@ -18,12 +18,13 @@ async def aclose_runtime(agent: Agent, store: AsyncSessionStore) -> None:
     async with AsyncExitStack() as stack:
         stack.push_async_callback(store.aclose)
         # 当前模型适配器分别持有同步和异步客户端，两者都需要关闭。
-        close = getattr(agent.llm, "close", None)
-        if callable(close):
-            stack.push_async_callback(asyncio.to_thread, close)
-        aclose = getattr(agent.llm, "aclose", None)
-        if callable(aclose):
-            stack.push_async_callback(aclose)
+        for client in (agent.llm, *agent.additional_models):
+            close = getattr(client, "close", None)
+            if callable(close):
+                stack.push_async_callback(asyncio.to_thread, close)
+            aclose = getattr(client, "aclose", None)
+            if callable(aclose):
+                stack.push_async_callback(aclose)
         stack.push_async_callback(asyncio.to_thread, agent.tools.shutdown)
         if agent.event_sink is not None:
             stack.push_async_callback(agent.event_sink.aflush)

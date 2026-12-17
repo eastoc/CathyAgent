@@ -50,7 +50,9 @@ OPENAI_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
 ```
 
-CathyAgent 仅使用 Responses API。在 [config/config.yaml](../config/config.yaml) 中设置 `LLM.provider`，可选 `astra_relay`（默认，第三方中转）、`astra` 或 `openai`。在[供应商配置](../config/llm/)中指定服务地址和模型，`type` 可填 `openai_responses` 或省略。用 `max_output_tokens` 设置输出上限。
+CathyAgent 仅使用 Responses API。在 [config/config.yaml](../config/config.yaml) 中设置 `model.default`，可选 `astra_relay`（默认，第三方中转）、`astra` 或 `openai`。在[供应商配置](../config/llm/)中指定服务地址和模型，`type` 可填 `openai_responses` 或省略。用 `max_output_tokens` 设置输出上限。
+
+使用 `python -m cathy config validate` 离线校验，或运行 `python -m cathy config show` 查看脱敏摘要。场景切换、模型分配和旧版迁移请参阅[配置指南](CONFIGURATION.md)。
 
 系统提示词在 `cathy/context.py` 中组装。项目级规则可写入项目根目录的 `AGENTS.md` 或 `CATHY.md`，会自动注入。
 
@@ -131,7 +133,7 @@ uv run --locked --extra simulation python -m simulation.mujoco --agent --no-view
 | **MCP 客户端接入**（FastMCP，stdio/remote，自动注册到 PluginRegistry） | ✅ |
 | **MCP roots 协商**（`file://` 规范化 + filesystem 参数自动推断） | ✅ |
 | **MCP 工具命名**（`mcp__<server>__<tool>`，单 server 回退 `mcp__<tool>`） | ✅ |
-| **MCP 权限治理**（`PERMISSION.mcp_rules`：deny/ask/allow） | ✅ |
+| **MCP 权限治理**（`permission.mcp_rules`：deny/ask/allow） | ✅ |
 | **Agent 主导的 MuJoCo manipulation Runtime** | ✅ |
 | **Unitree Z1 三色方块物理抓取环境** | ✅ |
 | **多模态 RGB 观测与内容寻址 Artifact** | ✅ |
@@ -190,23 +192,23 @@ uv run --locked --extra simulation python -m simulation.mujoco --agent --no-view
 
 ## MCP 与权限治理
 
-- MCP 启动入口在 `config/config.yaml` 的 `MCP` 段，支持本地 stdio 与远端服务。
+- MCP 服务由[场景文件](../config/profiles/general.yaml)的 `mcp.servers` 选择，支持本地 stdio 与远端服务。
 - roots 语义：filesystem server 会请求 client roots，当前实现会把路径规范为 `file://...` URI，避免 `url_parsing` 报错。
 - 工具名统一为 `mcp__<server>__<tool>`，方便按 server 维度写 hook 与权限规则。
-- `HOOKS` 的 matcher 现支持 glob（`* ? []`），可写 `mcp__fs__write_*` 这类策略。
-- `permission_gate` 支持 `PERMISSION.mcp_rules`，优先级为 `deny -> ask -> allow`，仅对 `mcp__*` 生效。
+- `hooks` 的 matcher 现支持 glob（`* ? []`），可写 `mcp__fs__write_*` 这类策略。
+- `permission_gate` 支持 `permission.mcp_rules`，优先级为 `deny -> ask -> allow`，仅对 `mcp__*` 生效。
 
-最小配置示例：
+以下片段展示场景文件中的内联配置。
 
 ```yaml
-MCP:
+mcp:
   enabled: true
-  mcp_servers:
+  servers:
     fs:
       command: npx
       args: ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
 
-HOOKS:
+hooks:
   PreToolUse:
     - hooks:
         - type: python
@@ -216,7 +218,7 @@ HOOKS:
         - type: python
           target: "cathy.hooks.builtin:block_dangerous_paths"
 
-PERMISSION:
+permission:
   trust_policy:
     builtin: allow
     verified: audit
@@ -268,14 +270,13 @@ asyncio.run(main())
 
 ### `search_agent`
 
-在 `config/config.yaml` 中配置子 Agent 整次调用的总超时（秒），修改后重启：
+在 [Agent 文件](../config/agents/)中设置整次调用的总超时（秒），也可以在 `config/config.local.yaml` 中覆盖。修改后重启。
 
 ```yaml
-SUBAGENT:
-  default_timeout_sec: 120
-  timeouts:
-    search_agent: 120
-    planner_executor: 300
+default_timeout_sec: 120
+subagents:
+  search_agent: {timeout_sec: 120}
+  planner_executor: {timeout_sec: 300}
 ```
 
 按名称设置的值优先于默认值；未配置 `SUBAGENT` 时保持原来的 30 秒限制。
@@ -338,10 +339,10 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 ## Hooks 中间件（Phase 3.5）
 
 8 类事件埋点 + Python/Command 双后端；配置形态与 Claude Code 的 `.claude/settings.json` 完全一致，
-项目根若放了 `.claude/settings.json`，会自动 merge 到 `config.yaml.HOOKS` 之后。
+项目根若放了 `.claude/settings.json`，会自动 merge 到 `config.yaml.hooks` 之后。
 
-> 默认运行档位是 `HOOKS_PROFILE: mvp`，只启用 3 个事件：`UserPromptSubmit` / `PreToolUse` / `PostToolUse`。  
-> 若要启用全部 8 类事件，把 `config/config.yaml` 里的 `HOOKS_PROFILE` 改成 `full`。
+> 默认运行档位是 `hooks_profile: mvp`，只启用 3 个事件：`UserPromptSubmit` / `PreToolUse` / `PostToolUse`。
+> 若要启用全部 8 类事件，把 `config/config.yaml` 里的 `hooks_profile` 改成 `full`。
 
 | 事件 | 埋点 | 常用改写 |
 |------|------|---------|
@@ -365,7 +366,7 @@ START → planner ──→ executor ──┬─── (plan 仍有步骤) ─�
 独立运行时，可以在构造 `ToolExecutor` 时传入 `hooks` 和 `permission_cfg`。
 自定义子 Agent 也应通过这个入口调用工具，以使用同一套执行策略。
 
-### MVP 默认 hook 组合（`HOOKS_PROFILE: mvp`）
+### MVP 默认 hook 组合（`hooks_profile: mvp`）
 
 | Hook | 事件 | 作用 |
 |------|------|------|
@@ -391,7 +392,7 @@ def my_post_tool(event: HookEvent) -> HookDecision:
 
 ```yaml
 # config/config.yaml
-HOOKS:
+hooks:
   PostToolUse:
     - hooks:
         - { type: python, target: "plugins.community.my_audit.hook:my_post_tool" }
@@ -400,7 +401,7 @@ HOOKS:
 **Command（兼容 Claude Code 已有脚本）：**
 
 ```yaml
-HOOKS:
+hooks:
   PreToolUse:
     - matcher: "write_file"
       hooks:
@@ -423,8 +424,14 @@ CathyAgent/
   config/
     .env                      # 密钥（gitignored）
     llm/                      # 各供应商的 Responses 配置
-    config.yaml               # LLM / TAVILY_API_KEY / AGENT / SESSION
-    config.py                 # 配置加载器
+    config.yaml               # v1 入口
+    profiles/                 # 场景
+    agents/                   # Agent 参数
+    mcp/                      # 服务定义
+    hooks/                    # Hook 规则
+    policies/                 # 沙盒与权限
+    config.py                 # 兼容导入入口
+  cathy/config/               # 配置加载与验证
   cathy/
     agent.py                  # 主 Agent 的会话、Hook、工具调度和后台续跑
     runtime/                  # 运行模式、依赖装配、会话绑定和资源释放
