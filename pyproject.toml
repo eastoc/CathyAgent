@@ -1,0 +1,32 @@
+[project]
+name = "cathyagent"
+version = "0.1.0"
+description = "Local agent harness with tool use and MuJoCo manipulation"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=2.0.0",
+    "pyyaml>=6.0",
+    "tavily-python>=0.7.0",
+    "jsonschema>=4.20.0",
+    "langgraph>=0.2.0",
+    "fastmcp>=2.0.0",
+    "mcp-server-time>=2026.1.0",
+    "cadquery",
+    "mujoco==3.10.0",
+]
+
+[project.optional-dependencies]
+simulation = [
+    "numpy>=2.0.0",
+    "requests>=2.31.0",
+    "pillow>=10.0.0",
+    "pyzmq>=25.0.0",
+    "onnxruntime>=1.20.0,<2.0.0",
+    "msgpack>=1.0.4",
+    "websocket-client>=1.8.0",
+]
+
+[tool.uv]
+# Run from the checkout: config, plugins, skills and assets live alongside cathy.
+package = false

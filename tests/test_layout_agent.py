@@ -1,8 +1,8 @@
 import unittest
 import json
-from types import SimpleNamespace
 from typing import Any
 
+from cathy.contracts import ModelRequest, ModelResponse  # noqa: E402
 from robot_sdk.kinematics.scaling import (
     KinematicScalingRequest,
     build_profile_kinematic_model,
@@ -19,22 +19,16 @@ from subagents.layout_agent.schema import LinkMorphologyDecision
 from tests.test_robot_sdk_cq_parts import FakeCadQuery
 
 
-def _make_response(text: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))]
-    )
-
-
 class _ScriptedLLM:
     def __init__(self, outputs: list[str]) -> None:
         self.outputs = list(outputs)
         self.calls: list[list[dict[str, Any]]] = []
 
-    def chat(self, messages: list[dict[str, Any]], **_kwargs: Any) -> SimpleNamespace:
-        self.calls.append(messages)
+    def generate(self, request: ModelRequest) -> ModelResponse:
+        self.calls.append(list(request.messages))
         if not self.outputs:
             raise AssertionError("LLM 调用次数超出脚本")
-        return _make_response(self.outputs.pop(0))
+        return ModelResponse(text=self.outputs.pop(0))
 
 
 class LayoutAgentTest(unittest.TestCase):

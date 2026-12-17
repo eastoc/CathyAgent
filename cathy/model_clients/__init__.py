@@ -6,11 +6,9 @@ from .invoke import (
     astream_model_response,
     generate_model_response,
 )
-from .openai_compatible_chat import OpenAICompatibleChatClient
 from .openai_responses import OpenAIResponsesClient
 
 __all__ = [
-    "OpenAICompatibleChatClient",
     "OpenAIResponsesClient",
     "build_model_client",
     "agenerate_model_response",

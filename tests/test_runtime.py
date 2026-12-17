@@ -93,6 +93,14 @@ class RuntimeTest(unittest.IsolatedAsyncioTestCase):
         register_mcp.assert_called_once()
         return runtime
 
+    async def test_subagent_timeout_config_reaches_runtime(self):
+        self.cfg["SUBAGENT"] = {
+            "default_timeout_sec": 90, "timeouts": {"planner_executor": 240},
+        }
+        runtime = await self.open_background_runtime()
+        policy = runtime.agent.tools.get_execution_policy("planner_executor")
+        self.assertEqual(policy.timeout_seconds, 240)
+
     async def test_general_profile_and_pending_continuation(self):
         runtime = await self.open_background_runtime()
         session = await runtime.open_session()

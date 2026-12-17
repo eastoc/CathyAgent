@@ -28,8 +28,8 @@ class LlmConfigTest(unittest.TestCase):
                     {
                         "LLM": {
                             "provider": "openai",
-                            "temperature": 0.5,
-                            "max_tokens": 2048,
+                            "reasoning_effort": "high",
+                            "max_output_tokens": 2048,
                             "roles": ["planner"],
                         }
                     }
@@ -42,8 +42,8 @@ class LlmConfigTest(unittest.TestCase):
             llm = get_llm(cfg)
             self.assertEqual(llm["name"], "openai")
             self.assertEqual(llm["model"], "gpt-4o-mini")
-            self.assertEqual(llm["temperature"], 0.5)
-            self.assertEqual(llm["max_tokens"], 2048)
+            self.assertEqual(llm["reasoning_effort"], "high")
+            self.assertEqual(llm["max_output_tokens"], 2048)
             self.assertEqual(llm["roles"], ["planner"])
 
     def test_get_llm_by_provider(self) -> None:
@@ -139,15 +139,14 @@ class LlmConfigTest(unittest.TestCase):
             for name, entry in cfg.get("LLM", {}).items()
             if name not in _LLM_META_KEYS and isinstance(entry, dict)
         }
-        self.assertIn("deepseek", providers)
-        self.assertIn("openai", providers)
-        self.assertIn("qwen", providers)
-        self.assertIn("astra", providers)
-        self.assertIn("astra_relay", providers)
+        self.assertTrue({"openai", "astra", "astra_relay"} <= providers)
+        for name in providers:
+            self.assertEqual(get_llm(cfg, name=name)["type"], "openai_responses")
         llm = get_llm(cfg)
         llm_section = cfg["LLM"]
-        self.assertEqual(llm["temperature"], llm_section["temperature"])
-        self.assertEqual(llm["max_tokens"], llm_section["max_tokens"])
+        relay = get_llm(cfg, name="astra_relay")
+        self.assertEqual(relay["max_output_tokens"], 30000)
+        self.assertEqual(relay["reasoning_effort"], "medium")
         self.assertEqual(llm["roles"], llm_section["roles"])
 
 

@@ -13,6 +13,7 @@ tests/**
 !tests/test_runtime.py
 !tests/test_message_recorder.py
 !tests/test_bubblewrap.py
+!tests/test_subagent_timeouts.py
 !simulation/mujoco/vla/tests/
 !simulation/mujoco/vla/tests/*.py
 /data/**

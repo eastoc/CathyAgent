@@ -11,13 +11,14 @@ import json
 import sys
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, Callable
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from cathy.contracts import ModelRequest, ModelResponse  # noqa: E402
+from cathy.contracts.content import coerce_content_blocks, content_blocks_to_text  # noqa: E402
 from cathy.plugins.base import ToolPlugin  # noqa: E402
 from cathy.plugins.manifest import Execution, PluginManifest, ToolSpec  # noqa: E402
 from cathy.plugins.registry import PluginRegistry, ToolView  # noqa: E402
@@ -68,39 +69,35 @@ def _build_view() -> ToolView:
     return ToolView(reg)
 
 
-def _make_response(*, content: str = "", tool_calls: list[Any] | None = None) -> SimpleNamespace:
-    msg = SimpleNamespace(content=content, tool_calls=tool_calls or None)
-    return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
-
-
-def _final(text: str) -> SimpleNamespace:
-    return _make_response(content=text)
+def _final(text: str) -> ModelResponse:
+    return ModelResponse(text=text)
 
 
 # ---------- 路由式 LLM ----------
 
 class _RoutingLLM:
-    """根据 system prompt 中的标识把每次 chat 路由到对应队列。"""
+    """根据 system prompt 中的标识把每次请求路由到对应队列。"""
 
     def __init__(
         self,
         *,
-        planner: list[SimpleNamespace],
-        executor: list[SimpleNamespace],
-        replanner: list[SimpleNamespace],
+        planner: list[ModelResponse],
+        executor: list[ModelResponse],
+        replanner: list[ModelResponse],
     ) -> None:
-        self._queues: dict[str, list[SimpleNamespace]] = {
+        self._queues: dict[str, list[ModelResponse]] = {
             "planner": list(planner),
             "executor": list(executor),
             "replanner": list(replanner),
         }
         self.call_log: list[dict[str, Any]] = []
 
-    def chat(self, messages, *, tools=None, tool_choice="auto"):
-        system_text = messages[0]["content"] if messages else ""
+    def generate(self, request: ModelRequest) -> ModelResponse:
+        messages = request.messages
+        system_text = content_blocks_to_text(coerce_content_blocks(messages[0]["content"]))
         node = self._classify(system_text)
         self.call_log.append(
-            {"node": node, "messages": list(messages), "tools": tools}
+            {"node": node, "messages": list(messages), "tools": request.tools}
         )
         queue = self._queues.get(node)
         if not queue:

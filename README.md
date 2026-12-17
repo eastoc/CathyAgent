@@ -21,8 +21,22 @@ The manipulation runtime is agent-driven: CathyAgent owns the multi-turn context
 ### 1. Install dependencies
 
 ```bash
-conda activate agent   # or your own Python 3.10+ environment
-pip install -r requirements.txt
+# Install uv first: https://docs.astral.sh/uv/getting-started/installation/
+uv sync --locked
+```
+
+Run commands from the project root. uv selects Python 3.11 from `.python-version`
+and creates an isolated `.venv` automatically; no Conda environment or manual
+activation is required. Dependencies are declared in `pyproject.toml` and pinned
+in `uv.lock`. Both files and `.python-version` belong in version control;
+`.venv` is ignored.
+
+For a standard-library venv and pip instead, use Python 3.11:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
 On Linux, install `bubblewrap` for sandboxed shell execution (`sudo apt install bubblewrap` on Ubuntu/Debian).
@@ -34,21 +48,35 @@ See [sandbox configuration and boundaries](docs/sandbox.md) (Chinese).
 `config/.env` can hold local API keys:
 
 ```env
-DEEPSEEK_API_KEY=sk-...
 OPENAI_API_KEY=sk-...
-QWEN_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
 ```
 
-Model settings live in `config/config.yaml`; provider-specific LLM configs live in `config/llm/<provider>.yaml`. The base system prompt is assembled in `cathy/context.py`, and project-level rules can be placed in `AGENTS.md` or `CATHY.md`.
+CathyAgent uses only the Responses API. Set `LLM.provider` in [config/config.yaml](config/config.yaml) to `astra_relay` (default, third-party relay), `astra`, or `openai`. Each [provider file](config/llm/) sets the endpoint and model. Use `type: openai_responses` or omit `type`. Set the output limit with `max_output_tokens`.
+
+The base system prompt is assembled in `cathy/context.py`, and project-level rules can be placed in `AGENTS.md` or `CATHY.md`.
 
 ### 3. Run
 
 ```bash
-python main.py
+uv run --locked python -m cathy
 # or
-python -m cathy
+uv run --locked python main.py
 ```
+
+With a manually activated venv, `python -m cathy` also works. CLI arguments pass
+through, for example `uv run --locked python -m cathy --session <id>`.
+
+To manage dependencies and refresh the pip compatibility export:
+
+```bash
+uv add package-name
+uv remove package-name
+uv export --locked --no-dev --no-hashes --output-file requirements.txt
+```
+
+Commit the updated `pyproject.toml`, `uv.lock`, and exported `requirements.txt`
+together. Use `uv lock --upgrade` to intentionally update locked versions.
 
 Inside the REPL:
 
@@ -65,13 +93,13 @@ Exit with `quit`, `exit`, `q`, or Ctrl+C.
 Install the optional simulation dependencies:
 
 ```bash
-pip install -r simulation/mujoco/requirements.txt
+uv sync --locked --extra simulation
 ```
 
 On macOS, launch the agent with `mjpython` so the passive Viewer can run on the UI thread:
 
 ```bash
-mjpython -m simulation.mujoco --agent
+uv run --locked --extra simulation mjpython -m simulation.mujoco --agent
 ```
 
 Example instruction:
@@ -83,7 +111,7 @@ Example instruction:
 Use `--no-viewer` for CI or headless execution:
 
 ```bash
-python -m simulation.mujoco --agent --no-viewer
+uv run --locked --extra simulation python -m simulation.mujoco --agent --no-viewer
 ```
 
 ## Capabilities
@@ -91,7 +119,7 @@ python -m simulation.mujoco --agent --no-viewer
 | Module | Status |
 |---|---|
 | Single-loop ReAct agent loop | Done |
-| OpenAI-compatible LLM client, including `max_tokens` / `max_completion_tokens` compatibility | Done |
+| OpenAI Responses API client with streaming and tool calls | Done |
 | Multi-layer system prompt assembly, including tool catalog and skill catalog | Done |
 | Declarative plugin system with `plugin.yaml` and `PluginRegistry` | Done |
 | Built-in plugins: `web_search`, `file_ops`, `current_datetime` | Done |
@@ -167,6 +195,21 @@ The main agent receives a filtered `ToolView`. In the default runtime, raw `web_
 Concrete subagents live under project-root `subagents/<name>/agent.py`. The framework layer remains in `cathy/subagent/` and contains `Subagent`, `SubagentResult`, the generic runner, and the `SubagentToolPlugin` adapter.
 
 ### `search_agent`
+
+Set whole-call subagent timeouts (seconds) in `config/config.yaml`, then restart:
+
+```yaml
+SUBAGENT:
+  default_timeout_sec: 120
+  timeouts:
+    search_agent: 120
+    planner_executor: 300
+```
+
+Per-agent values override the default. Missing `SUBAGENT` settings retain the
+legacy 30-second limit. Values must be finite positive numbers. The budget includes
+model requests, nested tools and waiting; LLM, web search and MCP request timeouts
+still apply independently. Nested subagent calls must also fit the parent budget.
 
 `search_agent` wraps web search as a LangGraph state machine:
 
@@ -286,7 +329,7 @@ CathyAgent/
   cathy/
     agent.py                  # Session-aware ReAct loop
     context.py                # System prompt assembly and history budget
-    llm.py                    # OpenAI-compatible client
+    model_clients/            # OpenAI Responses API client
     logger.py                 # Central logger config
     cli.py                    # REPL entrypoint
     plugins/                  # Plugin framework

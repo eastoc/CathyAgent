@@ -81,23 +81,23 @@ simulation/mujoco/
 ## 安装与运行
 
 ```bash
-python -m pip install -r simulation/mujoco/requirements.txt
+uv sync --locked --extra simulation
 
 # macOS 必须使用 mjpython 才能打开被动 Viewer
-mjpython -m simulation.mujoco --describe
+uv run --locked --extra simulation mjpython -m simulation.mujoco --describe
 
 # 无渲染状态观测（适合 CI/headless）
-python -m simulation.mujoco --observe --no-viewer
+uv run --locked --extra simulation python -m simulation.mujoco --observe --no-viewer
 
 # 单色或三色物理回归；评分器不暴露给 Agent
-mjpython -m simulation.mujoco --scripted red
-mjpython -m simulation.mujoco --scripted all
+uv run --locked --extra simulation mjpython -m simulation.mujoco --scripted red
+uv run --locked --extra simulation mjpython -m simulation.mujoco --scripted all
 
 # 使用 CathyAgent 配置中的 LLM 启动多轮操作
-mjpython -m simulation.mujoco --agent
+uv run --locked --extra simulation mjpython -m simulation.mujoco --agent
 
 # 测试
-python -m unittest discover -s simulation/mujoco/tests -v
+uv run --locked --extra simulation python -m unittest discover -s simulation/mujoco/tests -v
 ```
 
 Z1 工具默认连接

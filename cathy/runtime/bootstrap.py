@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from pathlib import Path
@@ -178,12 +179,38 @@ def _build_hooks(cfg: dict) -> HookManager:
     return hooks
 
 
+def _subagent_timeouts(cfg: dict) -> tuple[float, dict[str, float]]:
+    section = cfg.get("SUBAGENT", {})
+    if not isinstance(section, dict):
+        raise ValueError("SUBAGENT 必须是映射")
+    overrides = section.get("timeouts", {})
+    if not isinstance(overrides, dict):
+        raise ValueError("SUBAGENT.timeouts 必须是映射")
+
+    def seconds(value: Any, field: str) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{field} 必须是有限正数（秒）") from None
+        if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
+            raise ValueError(f"{field} 必须是有限正数（秒）")
+        return parsed
+
+    default = seconds(section.get("default_timeout_sec", 30), "SUBAGENT.default_timeout_sec")
+    return default, {
+        name: seconds(value, f"SUBAGENT.timeouts.{name}")
+        for name, value in overrides.items()
+    }
+
+
 def _register_subagents(
-    registry: PluginRegistry, llm: ModelClient, hooks: HookManager,
+    registry: PluginRegistry, llm: ModelClient, hooks: HookManager, *, cfg: dict,
 ) -> None:
     # 不使用子 Agent 的运行模式无需安装 LangGraph。
     from subagents.planner_executor import PlannerExecutorSubagent
     from subagents.search_agent import SearchAgent
+
+    default_timeout, timeouts = _subagent_timeouts(cfg)
 
     # ---- SearchAgent：封装 web_search，父 agent 不直接暴露裸 web_search。 ----
     if registry.get_tool_descriptor("web_search") is not None:
@@ -192,7 +219,9 @@ def _register_subagents(
             tools=ToolView(registry, allowed={"web_search"}),
         )
         registry.register_internal_plugin(
-            build_subagent_tool_manifest(search_agent),
+            build_subagent_tool_manifest(
+                search_agent, timeout_seconds=timeouts.get(search_agent.name, default_timeout),
+            ),
             SubagentToolPlugin(search_agent, hooks=hooks),
         )
         logger.info("[subagents] exposed: search_agent")
@@ -207,7 +236,9 @@ def _register_subagents(
     )
     planner_executor = PlannerExecutorSubagent(llm=llm, tools=subagent_tool_view)
     registry.register_internal_plugin(
-        build_subagent_tool_manifest(planner_executor),
+        build_subagent_tool_manifest(
+            planner_executor, timeout_seconds=timeouts.get(planner_executor.name, default_timeout),
+        ),
         SubagentToolPlugin(planner_executor, hooks=hooks),
     )
     logger.info("[subagents] exposed: planner_executor")
@@ -224,7 +255,7 @@ def _configure_tools(
     if profile.enable_mcp:
         _maybe_register_mcp(cfg, registry)
     if profile.enable_subagents:
-        _register_subagents(registry, llm, hooks)
+        _register_subagents(registry, llm, hooks, cfg=cfg)
 
     exposed = ToolView(registry, allowed=profile.allowed_tools, blocked={"web_search"})
     return exposed, build_skill_catalog(skills)

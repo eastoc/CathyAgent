@@ -19,7 +19,9 @@ from ..run_context import bind_run_context, current_run_context
 from .base import Subagent, SubagentResult
 
 
-def build_subagent_tool_manifest(subagent: Subagent) -> PluginManifest:
+def build_subagent_tool_manifest(
+    subagent: Subagent, *, timeout_seconds: float | None = None,
+) -> PluginManifest:
     return PluginManifest(
         name=subagent.name,
         version="0.1.0",
@@ -29,6 +31,7 @@ def build_subagent_tool_manifest(subagent: Subagent) -> PluginManifest:
                 name=subagent.name,
                 description=subagent.description,
                 input_schema=subagent.input_schema,
+                timeout_seconds=timeout_seconds,
             )
         ],
         permissions={"network": False, "filesystem": False},

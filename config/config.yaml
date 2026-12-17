@@ -1,8 +1,8 @@
 # LLM：provider + 通用推理参数；各供应商连接信息见 config/llm/<name>.yaml
 LLM:
   provider: astra_relay # astra=OpenAI 官方；astra_relay=第三方中转
-  temperature: 1.0
-  max_tokens: 128000
+  reasoning_effort: low
+  max_output_tokens: 8192
   timeout_sec: 120
   max_retries: 3
   retry_backoff_initial_sec: 1
@@ -13,6 +13,14 @@ LLM:
 # general：启用插件工具、Skills、MCP 和 Subagents。
 # robot_harness 是纯 VLM 策略运行时，会跳过 MCP 注册。
 RUNTIME_PROFILE: general
+
+# 子 Agent 整次调用的总超时（包括内部模型请求、工具调用和等待），单位：秒。
+# 单独设置优先于 default_timeout_sec；修改后重启进程生效。
+SUBAGENT:
+  default_timeout_sec: 120
+  timeouts:
+    search_agent: 120
+    planner_executor: 300
 
 TAVILY_API_KEY: ${TAVILY_API_KEY}
 

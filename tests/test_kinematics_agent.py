@@ -4,13 +4,13 @@ import sys
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from cathy.contracts import ModelRequest, ModelResponse  # noqa: E402
 from robot_sdk.kinematics.dh import estimate_reach  # noqa: E402
 
 HAS_LANGGRAPH = find_spec("langgraph") is not None
@@ -20,22 +20,16 @@ else:
     KinematicsAgent = None  # type: ignore[assignment]
 
 
-def _make_response(text: str) -> SimpleNamespace:
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))]
-    )
-
-
 class _ScriptedLLM:
     def __init__(self, outputs: list[str]) -> None:
         self.outputs = list(outputs)
         self.calls: list[list[dict[str, Any]]] = []
 
-    def chat(self, messages: list[dict[str, Any]], **_kwargs: Any) -> SimpleNamespace:
-        self.calls.append(messages)
+    def generate(self, request: ModelRequest) -> ModelResponse:
+        self.calls.append(list(request.messages))
         if not self.outputs:
             raise AssertionError("LLM 调用次数超出脚本")
-        return _make_response(self.outputs.pop(0))
+        return ModelResponse(text=self.outputs.pop(0))
 
 
 class _FakeTools:

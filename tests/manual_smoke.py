@@ -1,4 +1,4 @@
-"""手动烟测（联网，需 QWEN_API_KEY / TAVILY_API_KEY）。
+"""手动烟测（联网，需 OPENAI_API_KEY / TAVILY_API_KEY）。
 
 不进 unittest 套件；直接 `python tests/manual_smoke.py` 运行。
 专门用来分别打中 Phase 3 的各项能力：

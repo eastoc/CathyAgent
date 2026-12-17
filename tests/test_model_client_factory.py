@@ -12,44 +12,35 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from cathy.model_clients import (  # noqa: E402
-    OpenAICompatibleChatClient,
     OpenAIResponsesClient,
     build_model_client,
 )
 
 
 class ModelClientFactoryTest(unittest.TestCase):
-    @patch("cathy.model_clients.openai_compatible_chat.OpenAI")
-    def test_builds_qwen_compatible_chat_client(self, openai_cls) -> None:
-        client = build_model_client(
-            {
-                "type": "openai_compatible_chat",
-                "api_key": "qwen-key",
-                "api_base": "https://dashscope.example/v1",
-                "model": "qwen3.5-small",
-                "extra_body": {"enable_thinking": True},
-            }
-        )
+    @patch("cathy.model_clients.openai_responses.OpenAI")
+    def test_defaults_to_responses_and_accepts_alias(self, _openai_cls) -> None:
+        config = {
+            "api_key": "key",
+            "api_base": "https://example.test/v1",
+            "model": "example",
+        }
+        for options in ({}, {"type": "responses"}, {"client_type": "openai_responses"}):
+            with self.subTest(options=options):
+                client = build_model_client({**config, **options})
+                self.assertIsInstance(client, OpenAIResponsesClient)
+                self.assertFalse(hasattr(client, "chat"))
 
-        self.assertIsInstance(client, OpenAICompatibleChatClient)
-        self.assertEqual(client.model, "qwen3.5-small")
-        self.assertEqual(client.extra_body, {"enable_thinking": True})
-
-        client.chat([{"role": "user", "content": "你好"}])
-        kwargs = openai_cls.return_value.chat.completions.create.call_args.kwargs
-        self.assertEqual(kwargs["extra_body"], {"enable_thinking": True})
-
-    @patch("cathy.model_clients.openai_compatible_chat.OpenAI")
-    def test_legacy_openai_compatible_type_remains_supported(self, _openai_cls) -> None:
-        client = build_model_client(
-            {
-                "type": "openai_compatible",
-                "api_key": "qwen-key",
-                "api_base": "https://dashscope.example/v1",
-                "model": "qwen3.5-small",
-            }
-        )
-        self.assertIsInstance(client, OpenAICompatibleChatClient)
+    def test_rejects_removed_chat_types(self) -> None:
+        for key in ("type", "client_type"):
+            for value in (
+                "openai_compatible",
+                "openai_compatible_chat",
+                "chat_completions",
+            ):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaisesRegex(ValueError, "仅支持 openai_responses"):
+                        build_model_client({key: value})
 
     @patch("cathy.model_clients.openai_responses.OpenAI")
     def test_builds_astra_responses_client(self, _openai_cls) -> None:
@@ -63,9 +54,6 @@ class ModelClientFactoryTest(unittest.TestCase):
                 "max_output_tokens": 16384,
                 "async_tools": False,
                 "use_previous_response_id": False,
-                # 共享配置中的 Chat 参数必须被 Responses 分支忽略。
-                "temperature": 0.7,
-                "max_tokens": 128000,
             }
         )
 

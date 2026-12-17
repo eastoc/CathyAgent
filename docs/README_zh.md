@@ -21,8 +21,20 @@ Manipulation Runtime 由 CathyAgent 主导：Harness 维护多轮上下文，并
 ### 1. 安装依赖
 
 ```bash
-conda activate agent   # 或你自己的 Python 3.10+ 环境
-pip install -r requirements.txt
+# 先安装 uv：https://docs.astral.sh/uv/getting-started/installation/
+uv sync --locked
+```
+
+请在项目根目录执行命令。uv 根据 `.python-version` 选择 Python 3.11，自动创建
+独立的 `.venv`，无需 Conda 或手动激活。`pyproject.toml` 声明依赖，`uv.lock`
+锁定版本；这两个文件和 `.python-version` 应提交到版本库，`.venv` 已被忽略。
+
+也可以仅使用标准库 venv 和 pip，建议使用 Python 3.11：
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 ```
 
 Linux 执行 Shell 工具还需要安装 `bubblewrap`（Ubuntu/Debian：`sudo apt install bubblewrap`）。
@@ -31,22 +43,38 @@ Linux 执行 Shell 工具还需要安装 `bubblewrap`（Ubuntu/Debian：`sudo ap
 
 ### 2. 配置密钥
 
-`config/.env` 已包含示例 key。如需替换：
+在 `config/.env` 中填写所选服务的密钥。
 
 ```env
-DEEPSEEK_API_KEY=sk-...
+OPENAI_API_KEY=sk-...
 TAVILY_API_KEY=tvly-...
 ```
 
-模型参数可在 `config/config.yaml` 中调整；系统提示词在 `cathy/context.py`；项目级规则可写入项目根的 `AGENTS.md` 或 `CATHY.md`，会自动注入。
+CathyAgent 仅使用 Responses API。在 [config/config.yaml](../config/config.yaml) 中设置 `LLM.provider`，可选 `astra_relay`（默认，第三方中转）、`astra` 或 `openai`。在[供应商配置](../config/llm/)中指定服务地址和模型，`type` 可填 `openai_responses` 或省略。用 `max_output_tokens` 设置输出上限。
+
+系统提示词在 `cathy/context.py` 中组装。项目级规则可写入项目根目录的 `AGENTS.md` 或 `CATHY.md`，会自动注入。
 
 ### 3. 运行
 
 ```bash
-python main.py
+uv run --locked python -m cathy
 # 或
-python -m cathy
+uv run --locked python main.py
 ```
+
+手动激活 venv 后也可直接执行 `python -m cathy`。启动参数可直接追加，
+例如 `uv run --locked python -m cathy --session <id>`。
+
+新增、删除依赖后，重新导出供 pip 使用的兼容文件：
+
+```bash
+uv add package-name
+uv remove package-name
+uv export --locked --no-dev --no-hashes --output-file requirements.txt
+```
+
+将更新后的 `pyproject.toml`、`uv.lock` 和 `requirements.txt` 一起提交。
+需要主动升级已锁定版本时执行 `uv lock --upgrade`。
 
 进入 REPL 后即可对话，例如：
 
@@ -63,13 +91,13 @@ python -m cathy
 安装可选仿真依赖：
 
 ```bash
-pip install -r simulation/mujoco/requirements.txt
+uv sync --locked --extra simulation
 ```
 
 macOS 需要使用 `mjpython`，让被动 Viewer 在 UI 线程中运行：
 
 ```bash
-mjpython -m simulation.mujoco --agent
+uv run --locked --extra simulation mjpython -m simulation.mujoco --agent
 ```
 
 输入自然语言任务：
@@ -81,7 +109,7 @@ mjpython -m simulation.mujoco --agent
 CI 或无桌面环境使用：
 
 ```bash
-python -m simulation.mujoco --agent --no-viewer
+uv run --locked --extra simulation python -m simulation.mujoco --agent --no-viewer
 ```
 
 ## 当前能力（Phase 5.1 · MCP + 权限治理）
@@ -89,7 +117,7 @@ python -m simulation.mujoco --agent --no-viewer
 | 模块 | 状态 |
 |------|------|
 | Single-loop ReAct 主循环 | ✅ |
-| OpenAI 兼容 LLM 客户端（兼容 `max_tokens` / `max_completion_tokens` 差异） | ✅ |
+| OpenAI Responses API 客户端，支持流式输出和工具调用 | ✅ |
 | 多级 system prompt 装配（含工具目录 + skill 目录） | ✅ |
 | 声明式插件系统（`plugin.yaml` + `PluginRegistry`） | ✅ |
 | 内置插件 `web_search` / `file_ops` / `current_datetime`（`web_search` 默认由 `search_agent` 封装） | ✅ |
@@ -240,6 +268,20 @@ asyncio.run(main())
 
 ### `search_agent`
 
+在 `config/config.yaml` 中配置子 Agent 整次调用的总超时（秒），修改后重启：
+
+```yaml
+SUBAGENT:
+  default_timeout_sec: 120
+  timeouts:
+    search_agent: 120
+    planner_executor: 300
+```
+
+按名称设置的值优先于默认值；未配置 `SUBAGENT` 时保持原来的 30 秒限制。
+值必须为有限正数。总预算包括模型请求、内部工具调用和等待；LLM、搜索插件、
+MCP 各自的请求超时仍独立生效。嵌套调用还受父级剩余预算约束。
+
 `search_agent` 封装裸 `web_search`。主 agent 和 `planner_executor` 默认看不到 `web_search`，需要搜索时调用 `search_agent`：
 
 ```
@@ -380,14 +422,15 @@ HOOKS:
 CathyAgent/
   config/
     .env                      # 密钥（gitignored）
-    config.yaml               # LLM_API / TAVILY_API_KEY / AGENT / SESSION
+    llm/                      # 各供应商的 Responses 配置
+    config.yaml               # LLM / TAVILY_API_KEY / AGENT / SESSION
     config.py                 # 配置加载器
   cathy/
     agent.py                  # 主 Agent 的会话、Hook、工具调度和后台续跑
     runtime/                  # 运行模式、依赖装配、会话绑定和资源释放
     react/                    # 主 Agent 和 SubagentRunner 共用的循环与状态
     context.py                # 多级 system prompt 装配 + 预算截断 + PreCompact hook
-    llm.py                    # OpenAI 兼容客户端
+    model_clients/            # OpenAI Responses API 客户端
     logger.py                 # 统一 logger 配置，日志输出到项目根 log/
     cli.py                    # 命令行参数、交互输入和流式输出
     plugins/

@@ -1,4 +1,4 @@
-"""统一模型调用入口，并为旧式测试客户端保留临时兼容。"""
+"""统一模型调用入口。"""
 
 from __future__ import annotations
 
@@ -13,11 +13,6 @@ from ..contracts import (
     ModelTool,
     ModelTurnState,
 )
-from .openai_compatible_chat import (
-    convert_chat_messages,
-    convert_chat_tool,
-    normalize_chat_response,
-)
 
 
 def generate_model_response(
@@ -31,40 +26,21 @@ def generate_model_response(
     delta_messages: Sequence[dict[str, Any]] | None = None,
     attachment_resolver: AttachmentResolver | None = None,
 ) -> ModelResponse:
-    """调用统一 ``ModelClient``；旧 ``chat`` 对象只用于迁移期兼容。"""
+    """通过 ModelClient 生成一轮响应。"""
     generate = getattr(llm, "generate", None)
-    if callable(generate):
-        return generate(
-            ModelRequest(
-                messages=messages,
-                tools=tools,
-                tool_choice=tool_choice,
-                stage=stage,
-                turn_state=turn_state,
-                delta_messages=delta_messages,
-                attachment_resolver=attachment_resolver,
-            )
-        )
-
-    chat = getattr(llm, "chat", None)
-    if not callable(chat):
+    if not callable(generate):
         raise TypeError("模型客户端必须实现 generate(ModelRequest)")
-    try:
-        raw_response = chat(
-            convert_chat_messages(messages, attachment_resolver=attachment_resolver),
-            tools=[convert_chat_tool(tool) for tool in tools] if tools else None,
+    return generate(
+        ModelRequest(
+            messages=messages,
+            tools=tools,
             tool_choice=tool_choice,
             stage=stage,
+            turn_state=turn_state,
+            delta_messages=delta_messages,
+            attachment_resolver=attachment_resolver,
         )
-    except TypeError as exc:
-        if "stage" not in str(exc):
-            raise
-        raw_response = chat(
-            convert_chat_messages(messages, attachment_resolver=attachment_resolver),
-            tools=[convert_chat_tool(tool) for tool in tools] if tools else None,
-            tool_choice=tool_choice,
-        )
-    return normalize_chat_response(raw_response)
+    )
 
 
 async def agenerate_model_response(

@@ -10,28 +10,16 @@ from typing import Any
 import yaml
 
 _ENV_PATTERN = re.compile(r"\$\{([^}]+)\}")
-_LLM_META_KEYS = frozenset(
-    {
-        "provider",
-        "config_dir",
-        "temperature",
-        "max_tokens",
-        "roles",
-        "timeout_sec",
-        "max_retries",
-        "retry_backoff_initial_sec",
-        "retry_backoff_max_sec",
-    }
-)
 _LLM_DEFAULT_KEYS = (
-    "temperature",
-    "max_tokens",
+    "reasoning_effort",
+    "max_output_tokens",
     "roles",
     "timeout_sec",
     "max_retries",
     "retry_backoff_initial_sec",
     "retry_backoff_max_sec",
 )
+_LLM_META_KEYS = frozenset({"provider", "config_dir", *_LLM_DEFAULT_KEYS})
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -187,15 +175,16 @@ def get_llm(
 
         # config/config.yaml
         LLM:
-          provider: deepseek
-          temperature: 0.7
-          max_tokens: 4096
+          provider: openai
+          reasoning_effort: low
+          max_output_tokens: 8192
           roles: [planner, executor]
 
-        # config/llm/deepseek.yaml
-        api_key: ${DEEPSEEK_API_KEY}
-        api_base: https://api.deepseek.com
-        model: deepseek-v4-pro
+        # config/llm/openai.yaml
+        type: openai_responses
+        api_key: ${OPENAI_API_KEY}
+        api_base: https://api.openai.com/v1
+        model: gpt-5.5
 
     兼容旧 schema ``LLM_API: [{ name, ... }, ...]``。
     """

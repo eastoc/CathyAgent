@@ -307,7 +307,7 @@ class OpenAIResponsesClient:
                 convert_response_tool(tool, include_async=self.async_tools)
                 for tool in request.tools
             ]
-            kwargs["tool_choice"] = convert_tool_choice(request.tool_choice)
+            kwargs["tool_choice"] = request.tool_choice or "auto"
         return kwargs
 
     def _create_with_retry(self, kwargs: dict[str, Any], *, stage: str) -> Any:
@@ -411,16 +411,6 @@ def convert_response_tool(
     if include_async and tool.async_hint:
         converted["async"] = True
     return converted
-
-
-def convert_tool_choice(tool_choice: Any) -> Any:
-    """把 Chat Completions 的命名工具选择转换为 Responses 格式。"""
-    if not isinstance(tool_choice, Mapping):
-        return tool_choice or "auto"
-    function = tool_choice.get("function")
-    if isinstance(function, Mapping) and function.get("name"):
-        return {"type": "function", "name": str(function["name"])}
-    return dict(tool_choice)
 
 
 def convert_response_input(

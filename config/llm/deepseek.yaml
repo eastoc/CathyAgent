@@ -1,6 +1,0 @@
-type: openai_compatible
-api_key: ${DEEPSEEK_API_KEY}
-api_base: https://api.deepseek.com
-model: deepseek-flash
-extra_body:
-  reasoning_effort: high
